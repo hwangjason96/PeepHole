@@ -10,6 +10,11 @@ Rule 2 (this version):
 
 The display and camera are OFF by default. The sonar is only used
 while the inside motion sensor is active, so at rest the program sleeps.
+
+Two threads:
+  - main thread:       Qt (the window that shows the camera) + Picamera2
+  - background thread: the door loop (motion, sonar, DoorLogic)
+The door loop asks the main thread to switch the screen via MainThread.call().
 """
 
 import json
@@ -22,6 +27,10 @@ import threading
 import time
 
 from gpiozero import DigitalInputDevice, DigitalOutputDevice
+from picamera2 import Picamera2
+from picamera2.previews.qt import QGlPicamera2
+from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QApplication
 
 # ---- Settings (pins match README.md) -----------------------------------
 PIR_INSIDE_PIN = 27
@@ -38,6 +47,7 @@ NEAR_CONFIRM_S = 0         # must stay near this long before the screen turns on
                            # (0 = right away; 1.0 ignores people walking across)
 OFF_DELAY_S = 10           # screen stays on this long after they leave
 PIR_WARMUP_S = 60          # motion sensors give false alarms right after power-on
+CAMERA_SIZE = (1296, 972)  # preview resolution (a native mode of the OV5647)
 # -------------------------------------------------------------------------
 
 log = logging.getLogger("peephole")
@@ -85,7 +95,17 @@ class Screen:
     """The display plus the live camera view on it."""
 
     def __init__(self):
-        self.camera = None  # the running rpicam-hello process, when on
+        # Open the camera once and keep it STOPPED (not streaming) until needed.
+        # Opening takes ~0.2-0.3 s; starting an open camera only ~0.2 s.
+        self.picam2 = Picamera2()
+        self.picam2.configure(
+            self.picam2.create_preview_configuration(main={"size": CAMERA_SIZE}))
+        self.picam2.post_callback = self._on_frame
+        self.streaming = False
+        self._timing = None
+        # The window that shows the camera. keep_ar = black bars, no stretching.
+        self.view = QGlPicamera2(self.picam2, keep_ar=True)
+        self.view.setCursor(Qt.BlankCursor)  # hide the mouse pointer over it
 
     # How the display is switched:
     #   - The desktop keeps the display ENABLED all the time. Re-enabling a
@@ -130,51 +150,35 @@ class Screen:
         if self._is_awake() != on:
             raise RuntimeError(f"display did not turn {'on' if on else 'off'}")
 
-    @staticmethod
-    def warm_up() -> None:
-        """Load the camera software into memory without turning the camera on.
-        `--list-cameras` only asks which cameras exist (no streaming), so the
-        first real start later doesn't have to read everything from the SD card."""
-        start = time.monotonic()
-        subprocess.run(["rpicam-hello", "--list-cameras"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        log.info("camera software warmed up in %.1f s", time.monotonic() - start)
-
     def on(self) -> None:
         start = time.monotonic()
         self._display(True)
         awake = time.monotonic()
-        # Full-screen live preview until we stop it (-t 0 = run forever).
-        # -v 2 makes it print "Viewfinder frame 0" when the first picture shows.
-        self.camera = subprocess.Popen(
-            ["rpicam-hello", "-t", "0", "--fullscreen", "--info-text", "", "-v", "2"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self._timing = (start, awake)        # _on_frame logs the first frame
+        self.view.showFullScreen()
+        self.picam2.start()                  # camera starts streaming
+        self.streaming = True
         log.info("SCREEN ON  (display + camera)")
-        threading.Thread(target=self._watch_camera, args=(self.camera, start, awake),
-                         daemon=True).start()
 
-    @staticmethod
-    def _watch_camera(proc, start: float, awake: float) -> None:
-        """Runs in the background: log when the first frame appears, then keep
-        reading (and throwing away) the output so rpicam-hello never gets stuck
-        on a full pipe."""
-        for line in proc.stdout:
-            if line.startswith("Viewfinder frame 0"):
-                now = time.monotonic()
-                log.info("camera showing after %.2f s (screen wake %.2f s, camera %.2f s)",
-                         now - start, awake - start, now - awake)
-        proc.stdout.close()
+    def _on_frame(self, request) -> None:
+        """Picamera2 calls this for every frame (on its own thread)."""
+        if self._timing is not None:
+            start, awake = self._timing
+            self._timing = None
+            now = time.monotonic()
+            log.info("camera showing after %.2f s (screen wake %.2f s, camera %.2f s)",
+                     now - start, awake - start, now - awake)
 
     def off(self) -> None:
-        if self.camera is not None:
-            self.camera.terminate()
-            try:
-                self.camera.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.camera.kill()
-            self.camera = None
+        if self.streaming:
+            self.view.hide()
+            self.picam2.stop()               # camera stops streaming
+            self.streaming = False
         self._display(False)
         log.info("SCREEN OFF (display + camera)")
+
+    def close(self) -> None:
+        self.picam2.close()                  # give the camera back to the system
 
 
 LOG_CHANGE_CM = 10        # only log distance when it moves at least this much
@@ -233,45 +237,100 @@ def wait_for_pir_warmup() -> None:
         time.sleep(PIR_WARMUP_S - uptime)
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s",
-                        stream=sys.stdout)  # systemd's journal adds the time
-    log.info("Peephole starting")
+class MainThread(QObject):
+    """Lets the background thread run a function on Qt's main thread.
 
-    screen = Screen()
-    screen.off()  # Spec: display and camera are NEVER on by default.
-    screen.warm_up()
+    Qt windows (and our camera preview) may only be touched from the main
+    thread. call(fn) sends fn there and WAITS until it has finished, so to
+    the door loop it feels like an ordinary function call."""
 
-    # systemctl stop sends SIGTERM; turn it into a normal exit so `finally` runs.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    _run = pyqtSignal(object)
 
+    def __init__(self):
+        super().__init__()
+        # BlockingQueuedConnection: queue it for the main thread, then wait.
+        self._run.connect(self._execute, Qt.BlockingQueuedConnection)
+
+    def _execute(self, job) -> None:
+        fn, result = job
+        try:
+            fn()
+        except BaseException as e:   # hand the error back to the caller
+            result["error"] = e
+
+    def call(self, fn) -> None:
+        result = {}
+        self._run.emit((fn, result))
+        if "error" in result:
+            raise result["error"]
+
+
+def door_loop(screen: Screen, main_thread: MainThread) -> None:
+    """Runs on the background thread: motion -> distance -> screen on/off."""
     inside = DigitalInputDevice(PIR_INSIDE_PIN, pull_up=False)
     sonar = Sonar(SONAR_TRIG_PIN, SONAR_ECHO_PIN)
 
-    try:
-        wait_for_pir_warmup()
-        while True:
-            # IDLE: sleep until the inside motion sensor fires (no CPU used).
-            log.info("idle")
-            inside.wait_for_active()
-            log.info("inside motion")
-            global _last_logged
-            _last_logged = None  # always log the first reading of a new event
+    wait_for_pir_warmup()
+    while True:
+        # IDLE: sleep until the inside motion sensor fires (no CPU used).
+        log.info("idle")
+        inside.wait_for_active()
+        log.info("inside motion")
+        global _last_logged
+        _last_logged = None  # always log the first reading of a new event
 
-            # WATCHING: measure while there's motion or the screen is on.
-            logic = DoorLogic()
-            showing = False
-            while inside.is_active or showing:
-                want = logic.update(time.monotonic(), someone_near(sonar))
-                if want and not showing:
-                    screen.on()
-                elif showing and not want:
-                    screen.off()
-                showing = want
-                time.sleep(0.1)  # one reading already takes ~0.2 s
-            log.info("no motion and screen off")
+        # WATCHING: measure while there's motion or the screen is on.
+        logic = DoorLogic()
+        showing = False
+        while inside.is_active or showing:
+            want = logic.update(time.monotonic(), someone_near(sonar))
+            if want and not showing:
+                main_thread.call(screen.on)
+            elif showing and not want:
+                main_thread.call(screen.off)
+            showing = want
+            time.sleep(0.1)  # one reading already takes ~0.2 s
+        log.info("no motion and screen off")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(threadName)s: %(message)s",
+                        stream=sys.stdout)  # systemd's journal adds the time
+    logging.getLogger("picamera2").setLevel(logging.WARNING)  # only its problems
+    log.info("Peephole starting")
+
+    app = QApplication(sys.argv)
+    main_thread = MainThread()
+    screen = Screen()
+    screen.off()  # Spec: display and camera are NEVER on by default.
+
+    # systemctl stop sends SIGTERM -> quit Qt's loop so the cleanup below runs.
+    exit_code = {"code": 0}
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    # Python only notices signals when it gets to run; Qt's loop is C++ code.
+    # A do-nothing timer hands control back to Python 5x a second.
+    tick = QTimer()
+    tick.timeout.connect(lambda: None)
+    tick.start(200)
+
+    def run_door_loop():
+        try:
+            door_loop(screen, main_thread)
+        except Exception:
+            log.exception("door loop crashed")
+            exit_code["code"] = 1   # non-zero exit -> systemd restarts us
+            main_thread.call(app.quit)
+
+    threading.Thread(target=run_door_loop, name="door", daemon=True).start()
+    app.exec_()                    # main thread: run Qt until we quit
+
+    # Whatever happened, never leave the screen or camera on.
+    try:
+        screen.off()
     finally:
-        screen.off()  # whatever happens, never leave the screen or camera on
+        screen.close()
+    sys.exit(exit_code["code"])
 
 
 if __name__ == "__main__":
