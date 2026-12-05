@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import letin  # noqa: E402
+import sound  # noqa: E402
 
 failed = 0
 
@@ -34,10 +35,10 @@ for start in (5, 9, 14):                                       # three 1.5 s "ph
     voice[seg] = 3000 * np.sin(2 * np.pi * 220 * t[seg]) * np.sin(2 * np.pi * 900 * t[seg])
 hum = 3000 * np.sin(2 * np.pi * 60 * t)                        # loud mains hum (not voice)
 as16 = lambda x: np.clip(x, -32768, 32767).astype(np.int16)
-check("quiet room: no speech", letin.speech_seconds(as16(room)) < 0.3, True)
-s = letin.speech_seconds(as16(room + voice))
+check("quiet room: no speech", sound.speech_seconds(as16(room)) < 0.3, True)
+s = sound.speech_seconds(as16(room + voice))
 check(f"three phrases: ~4.5 s of speech (got {s:.1f})", 3.5 < s < 5.0, True)
-check("loud 60 Hz hum is NOT speech", letin.speech_seconds(as16(room + hum)) < 0.3, True)
+check("loud 60 Hz hum is NOT speech", sound.speech_seconds(as16(room + hum)) < 0.3, True)
 
 # --- closet colors: brown closet vs pink hallway
 import cv2  # noqa: E402

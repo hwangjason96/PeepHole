@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Offline tests for the 5-minute unfamiliar alert (src/alerts.py) and the
-presence measure (src/presence.py). No camera, no internet.
+"""Offline tests for the unfamiliar alert and the abnormal-activity check
+(src/alerts.py) and the presence measure (src/presence.py). No camera, no internet.
 
 Run:  python3 tools/test_alerts.py
 """
@@ -57,6 +57,46 @@ check("26% counts as present", cov >= presence.PRESENT_COVERAGE, True)
 brighter = np.clip(bg.astype(int) + 40, 0, 255).astype(np.uint8)   # camera exposure change
 check("whole picture brighter (exposure) -> not 'covered'",
       round(presence.coverage_between(brighter, bg), 2), 0.0)
+
+# --- abnormal outside activity: noise + motion + big change, together
+def crisis(events, until=60):
+    """events: {second: [what happened]}  ->  seconds when it fired.
+    'motion', 'loud', 'door' (door open), or a coverage number like 0.6."""
+    d = alerts.CrisisDetector(window_s=10, door_quiet_s=15, big_coverage=0.5)
+    motion_at = loud_at = door_at = None
+    fired = []
+    for t in range(until):
+        happened = events.get(t, [])
+        motion_at = t if "motion" in happened else motion_at
+        loud_at = t if "loud" in happened else loud_at
+        cov = next((x for x in happened if isinstance(x, float)), 0.1)
+        door = "door" in happened
+        door_at = t if door else door_at
+        if "new visit" in happened:
+            d.reset()
+        if d.update(t, motion_at, loud_at, None if door else cov, door_at, "familiar" in happened):
+            fired.append(t)
+    return fired
+
+check("all three together -> alert", crisis({5: ["motion", "loud", 0.7]}), [5])
+check("all three within 10 s -> alert when the last arrives",
+      crisis({2: ["motion"], 6: [0.6], 9: ["loud"]}), [9])
+check("loud but picture normal (a knock while someone stands there) -> nothing",
+      crisis({5: ["motion", "loud", 0.3]}), [])
+check("big change but quiet -> nothing", crisis({5: ["motion", 0.8]}), [])
+check("noise and change 20 s apart -> nothing", crisis({5: ["motion", "loud"], 25: ["motion", 0.8]}), [])
+check("no outside motion recently -> nothing", crisis({5: ["motion"], 30: ["loud", 0.8]}), [])
+check("only ONE alert per visit",
+      crisis({5: ["motion", "loud", 0.7], 30: ["motion", "loud", 0.7]}), [5])
+check("right after YOUR door was open (slam on the way out) -> nothing",
+      crisis({3: ["door"], 8: ["motion", "loud", 0.7]}), [])
+check("familiar face seen (you) -> nothing",
+      crisis({2: ["motion", "familiar"], 5: ["loud", 0.7]}), [])
+check("unfamiliar/no face -> alert", crisis({2: ["motion"], 5: ["loud", 0.7]}), [5])
+check("YOU LEAVING: door opens, THEN the outside visit starts, slam -> nothing",
+      crisis({2: ["door"], 3: ["door"], 5: ["new visit", "motion"], 7: ["loud", 0.8]}), [])
+check("door open long ago -> counts again",
+      crisis({3: ["door"], 30: ["motion", "loud", 0.7]}), [30])
 
 print(f"\n{'all passed' if not failed else f'{failed} FAILED'}")
 sys.exit(1 if failed else 0)

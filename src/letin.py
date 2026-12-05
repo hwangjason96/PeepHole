@@ -4,7 +4,7 @@
   1. the door opens: the camera is ON the door, so it suddenly sees the
      brown closet inside (ClosetDetector),
   2. a face is seen in front of the closet (that's who came in),
-  3. speech is heard right after (SpeechListener).
+  3. speech is heard right after (the shared Mic in sound.py).
 Each unfamiliar face that's let in gets +1 in the PendingVisitors store.
 At LETINS_TO_FAMILIAR you're asked on Telegram whether to make them familiar.
 
@@ -14,9 +14,7 @@ pending visitors stay in ~/.local/share/peephole/pending (owner-only).
 
 import json
 import os
-import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -77,68 +75,9 @@ class ClosetDetector:
 
 
 # ---- 2. Someone talks: the USB microphone -----------------------------------
-def find_mic():
-    """The USB mic's ALSA name, looked up by NAME (its card number can change
-    when other USB devices are plugged in)."""
-    out = subprocess.run(["arecord", "-l"], capture_output=True, text=True).stdout
-    m = re.search(r"card (\d+): .*USB PnP Sound Device", out)
-    return f"plughw:{m.group(1)},0" if m else None
-
-
-def speech_seconds(samples: np.ndarray, rate: int = 16000) -> float:
-    """How many seconds sound like speech: louder than the room's background
-    (by 12+ dB) AND mostly in the voice range (300-3400 Hz). Not a full
-    voice detector, but it ignores steady hum and most bangs and rumbles."""
-    frame = int(0.03 * rate)                          # 30 ms pieces
-    n = len(samples) // frame
-    if n == 0:
-        return 0.0
-    pieces = samples[:n * frame].reshape(n, frame).astype(np.float32)
-    rms = np.sqrt((pieces ** 2).mean(axis=1)) + 1e-6
-    db = 20 * np.log10(rms / 32768)
-    floor = np.percentile(db, 20)                     # the room's quiet level
-    spectrum = np.abs(np.fft.rfft(pieces, axis=1)) ** 2
-    freqs = np.fft.rfftfreq(frame, 1 / rate)
-    voice = spectrum[:, (freqs >= 300) & (freqs <= 3400)].sum(axis=1)
-    voice_share = voice / (spectrum.sum(axis=1) + 1e-9)
-    speechy = (db > floor + 12) & (voice_share > 0.6)
-    return float(speechy.sum() * frame / rate)
-
-
-class SpeechListener:
-    """Records SPEECH_WINDOW_S from the mic on a background thread and keeps
-    only one number: seconds of speech. The audio itself is never stored."""
-
-    def __init__(self):
-        self.device = find_mic()
-        self.result = None           # None until done, then seconds of speech
-        self._thread = None
-
-    @property
-    def available(self) -> bool:
-        return self.device is not None
-
-    def start(self) -> None:
-        if self._thread is None and self.available:
-            self._thread = threading.Thread(target=self._run, name="speech", daemon=True)
-            self._thread.start()
-
-    def _run(self) -> None:
-        try:
-            raw = subprocess.run(
-                ["arecord", "-D", self.device, "-f", "S16_LE", "-r", "16000", "-c", "1",
-                 "-t", "raw", "-q", "-d", str(SPEECH_WINDOW_S)],
-                capture_output=True, timeout=SPEECH_WINDOW_S + 10).stdout
-            self.result = speech_seconds(np.frombuffer(raw, dtype=np.int16))
-        except (subprocess.SubprocessError, OSError):
-            self.result = 0.0
-
-    def wait(self, timeout: float) -> float:
-        """Seconds of speech heard (0.0 if not started or failed)."""
-        if self._thread is None:
-            return 0.0
-        self._thread.join(timeout)
-        return self.result or 0.0
+# The shared microphone lives in sound.py (one recorder for everyone). At door
+# open, Visits starts it, waits SPEECH_WINDOW_S, then asks
+# mic.speech_seconds(door_open_at, door_open_at + SPEECH_WINDOW_S).
 
 
 # ---- 3. Remembering unfamiliar visitors who were let in ---------------------

@@ -17,7 +17,7 @@ on, to save power and keep the Pi cool.
 While the camera is on for Rule 1:
 
 - **Familiar face**: nothing happens.
-- **Unfamiliar person at the door for 5 minutes** (measured by how much of
+- **Unfamiliar person at the door for 2 minutes** (measured by how much of
   the picture they cover): a Telegram photo alert.
 - **"Almost" a match**: Telegram asks *"Is this X?"* with Yes/No buttons.
   Yes adds that photo to X's faces.
@@ -25,6 +25,27 @@ While the camera is on for Rule 1:
   in front of the closet, and the mic hears speech. That counts as one
   let-in. After **10 let-ins** Telegram asks *"Add as familiar?"*, and you
   reply with a name.
+- **Abnormal outside activity**: a Telegram photo alert, *"⚠️ Abnormal
+  outside activity detected"*, when all three happen within 10 s (see below).
+
+### Abnormal outside activity
+
+| Signal | Threshold |
+|---|---|
+| Motion outside | outside PIR active in the last 10 s |
+| A very loud noise | loudest 30 ms of sound at **-8 dBFS** or more (quiet room about -48; soft knock -20 to -25; strong knock -11 to -13) |
+| Picture far from normal | **50%** or more of the picture different from the empty hallway (normal visits: 10-37%) |
+
+It doesn't alert:
+- if a **familiar face** is seen during the visit (no face seen still alerts:
+  someone may hide their face or cover the camera),
+- for **15 s after your door was open** (the closet was in view). This covers
+  you leaving and slamming the door. The time is remembered across visits,
+  because the door opens before the outside visit starts.
+- more than **once per visit**.
+
+A very hard knock right at the door can reach the threshold (one test hit
+-3 dBFS), so the message says *"A hard knock can also cause this."*
 
 Also:
 
@@ -44,7 +65,7 @@ Also:
 | HC-SR04 distance sensor, Echo | **GPIO 24** (through a voltage divider: Echo is 5 V, the Pi is 3.3 V) |
 | Camera (OV5647) | CSI port, mounted sideways (the software rotates it) |
 | Raspberry Pi Touch Display 2 | DSI (`DSI-2`) |
-| USB microphone ("USB PnP Sound Device") | any USB port |
+| USB microphone ("USB PnP Sound Device") | any USB port; on only during outside visits and for 30 s after the door opens |
 
 ## How it runs
 
@@ -52,7 +73,7 @@ The program is a **systemd user service**: it starts at boot and restarts if it 
 
 ```bash
 systemctl --user status peephole       # is it running?
-journalctl --user -u peephole -f       # live log
+journalctl --user-unit peephole -f      # live log
 systemctl --user restart peephole      # after changing code
 ```
 
@@ -65,8 +86,9 @@ src/
   peephole.py      main program: sensors, Rule 1 / Rule 2, screen, camera, visits
   faces.py         face detection (YuNet) + recognition (SFace), the gallery
   presence.py      "how much of the picture is covered" vs the empty hallway
-  alerts.py        the 5-minute unfamiliar timer
-  letin.py         let-in signals: closet, speech, pending visitors
+  alerts.py        the 2-minute unfamiliar timer + abnormal-activity check
+  sound.py         the shared microphone (loudness + speech numbers)
+  letin.py         let-in signals: closet, pending visitors
   desk.py          Telegram questions and your answers
   telegram_bot.py  small Telegram Bot API client
   crime.py         NYPD CompStat incidents near home
@@ -87,7 +109,13 @@ tools/             checks, tests and setup (below)
 | `~/.local/share/peephole/closet_hist.npy` | the closet's colors (= door open) |
 | `~/.local/share/peephole/pending/` | unfamiliar visitors who were let in, with a count |
 
-Audio is never saved: the mic is only used to measure seconds of speech.
+Audio is never saved. Every 30 ms of sound is turned into two numbers
+(loudness, and how voice-like it is) and the sound itself is thrown away.
+
+**Only one program can record from the mic at a time** ("Device or resource
+busy"), so `src/sound.py` has one shared `Mic`. The let-in check and the
+abnormal-activity check both read from it, with `mic.start(name)` /
+`mic.stop(name)`, the same way the camera is shared.
 
 ## Tools
 
@@ -99,7 +127,7 @@ pause the service and start it again afterwards.
 ```bash
 python3 tools/sensor_check.py [seconds]      # PIRs + distance, live
 python3 tools/camera_check.py [out.jpg]      # take one picture
-python3 tools/mic_check.py [seconds]         # talk or clap: the bar jumps
+python3 tools/mic_check.py [seconds]         # talk, clap or knock: shows dBFS + "VERY LOUD"
 DISPLAY=:0 QT_QPA_PLATFORM=xcb python3 tools/screen_check.py [cycles]
 ```
 
@@ -118,7 +146,7 @@ python3 tools/crime_check.py [--example]     # see the crime data now
 
 ```bash
 python3 tools/test_logic.py      # Rule 2 timing
-python3 tools/test_alerts.py     # 5-minute timer
+python3 tools/test_alerts.py     # 2-minute timer, abnormal activity (incl. you leaving)
 python3 tools/test_letin.py      # speech, closet, let-in counting
 python3 tools/test_crime.py      # crime parsing and distances
 ```
@@ -136,8 +164,10 @@ python3 tools/test_crime.py      # crime parsing and distances
 Some numbers can be changed without editing code:
 
 ```bash
-systemctl --user set-environment PEEPHOLE_ALERT_AFTER_S=30       # alert after 30 s instead of 5 min
+systemctl --user set-environment PEEPHOLE_ALERT_AFTER_S=30       # alert after 30 s instead of 2 min
 systemctl --user set-environment PEEPHOLE_LETINS_TO_FAMILIAR=1   # ask after 1 let-in instead of 10
+systemctl --user set-environment PEEPHOLE_LOUD_DB=-15            # a strong knock counts as "very loud"
+systemctl --user set-environment PEEPHOLE_BIG_COVERAGE=0.3       # 30% changed counts as "far from normal"
 systemctl --user restart peephole
 ```
 
