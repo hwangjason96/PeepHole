@@ -30,7 +30,9 @@ RECOGNIZER_MODEL = os.path.join(MODELS_DIR, "face_recognition_sface_2021dec.onnx
 
 # ---- Settings -------------------------------------------------------------
 DETECT_SCORE = 0.8        # how sure YuNet must be that a box is a face
-MIN_FACE_PX = 60          # smaller faces are too blurry to recognize well
+MIN_FACE_PX = 60          # photos: smaller faces are too blurry to recognize well
+LIVE_MIN_FACE_PX = 100    # door camera: smaller (far away) faces gave wrong answers
+                          # in testing (a 64 px face scored "unfamiliar"), so skip them
 MAX_SIDE = 1280           # shrink big photos first (faster, same accuracy)
 # Similarity zones (cosine, -1..1). PROVISIONAL: to be tuned with real data
 # from the door camera. OpenCV suggests 0.363 as SFace's same/different line.
@@ -163,6 +165,16 @@ def enroll_folder(engine: FaceEngine, folder: str):
 
 
 # ---- Live recognition on camera frames -------------------------------------
+def upright_bgr(frame, rotate=cv2.ROTATE_90_CLOCKWISE):
+    """Camera frame -> image OpenCV can use:
+    Picamera2's XBGR8888 is R, G, B, unused; OpenCV wants B, G, R.
+    The camera is mounted sideways, so turn the picture upright too
+    (YuNet only finds upright faces)."""
+    image = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
+    if rotate is not None:
+        image = cv2.rotate(image, rotate)
+    return FaceEngine.shrink(image)
+
 @dataclass
 class Sighting:
     """One recognized face in one camera frame."""
@@ -195,12 +207,9 @@ class FaceWatcher:
             pass                         # busy: skip this frame
 
     def process(self, frame):
-        """One camera frame (Picamera2's XBGR8888 = R, G, B, unused) -> Sighting/None."""
-        image = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)   # OpenCV wants B, G, R
-        if self.rotate is not None:
-            image = cv2.rotate(image, self.rotate)        # faces must be upright
-        image = FaceEngine.shrink(image)
-        found = [f for f in self.engine.detect(image) if face_size(f) >= MIN_FACE_PX]
+        """One camera frame -> Sighting, or None if no big-enough face."""
+        image = upright_bgr(frame, self.rotate)
+        found = [f for f in self.engine.detect(image) if face_size(f) >= LIVE_MIN_FACE_PX]
         if not found:
             return None
         face = found[0]                                    # the biggest (closest) one
