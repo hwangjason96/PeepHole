@@ -506,13 +506,20 @@ class Visits:
       score over the whole visit (one good frame beats many blurry ones)."""
 
     def __init__(self, screen: Screen, main_thread: MainThread, telegram=None,
-                 presence_meter=None, desk=None, pending=None, mic=None):
+                 presence_meter=None, desk=None, pending=None, mic=None, entry=None):
         self.screen, self.main_thread = screen, main_thread
         self.telegram = telegram             # Telegram, or None
         self.presence = presence_meter       # PresenceMeter, or None
         self.desk = desk                     # Desk (Telegram questions), or None
         self.pending = pending               # letin.PendingVisitors, or None
         self.mic = mic                       # sound.Mic, or None
+        self.entry = entry                   # alerts.EntryWatcher, or None
+        self.stranger_image = None           # last outside frame with a non-familiar face
+        self.outside_image = None            # last outside frame (door closed)
+        self.clear_image = None              # last frame the camera could see through
+        self.swing = alerts.DoorSwing()      # door moving? (picture slides sideways)
+        self.cover = alerts.CoverWatcher()   # camera covered / blacked out?
+        self._swinging = False
         self._lock = threading.Lock()
         self.last_face_at = 0.0
         self.last_present_at = 0.0
@@ -558,10 +565,27 @@ class Visits:
         present = not closet and (s is not None or (
             coverage is not None and coverage >= presence.PRESENT_COVERAGE))
         door_opened = False
+        m = info.motion
         with self._lock:
             self.last_image, self.last_coverage, self.last_closet = image, coverage, closet
-            if closet:
+            # The door is moving (picture slides) or held open (closet in view)
+            swinging = self.swing.update(now, m)
+            swing_started = swinging and not self._swinging
+            self._swinging = swinging
+            door = closet or swinging
+            covered = m is not None and self.cover.covered(m)
+            cover_alert = self.cover.update(now, m)
+            if not covered:
+                self.clear_image = image
+            if door:
                 self.door_seen_at = now      # even outside a visit (you leaving)
+            elif not covered:
+                self.outside_image = image
+                if s is not None and s.zone != "familiar":
+                    self.stranger_image = image
+            entry = (self.entry.frame(now, door, s.zone if s is not None else None)
+                     if self.entry is not None else None)
+            entry_photo = self.stranger_image if entry == "unfamiliar face" else self.outside_image
             if closet and self.active:
                 if self.door_open_at is None:
                     self.door_open_at, door_opened = now, True
@@ -589,7 +613,15 @@ class Visits:
                                 if self.mic is not None else (None, None))
             crisis = self.active and self.crisis.update(
                 now, self.motion_at, loud_at, coverage, self.door_seen_at,
-                s is not None and s.zone == "familiar")
+                s.zone if s is not None else None)
+        if m is not None and abs(m.dx) >= 4 and m.response >= 0.25:
+            # Every notable slide, so a missed door swing can be explained later
+            log.info("slide %+.1f px (sure %.2f, %.2f s since last frame, sharp %.0f)",
+                     m.dx, m.response, m.gap, m.sharpness)
+        if swing_started:
+            log.info("door moved (camera picture slid %+.0f px)", m.dx)
+        if cover_alert:
+            self._send_cover(alerts.CoverWatcher.why(m))
         if door_opened:
             log.info("door opened (camera sees the closet)%s",
                      ": listening for speech" if self.pending is not None
@@ -601,6 +633,8 @@ class Visits:
             self._send_alert()
         if crisis:
             self._send_crisis(image, loudest)
+        if entry is not None:
+            self._door_opened(entry, entry_photo)
         if s is None:
             return
         with self._lock:
@@ -643,18 +677,43 @@ class Visits:
         """Loud noise + outside motion + picture far from normal, together."""
         with self._lock:
             covered = self.crisis.big_coverage_seen
-            ranked = sorted(self.best.items(), key=lambda kv: kv[1], reverse=True)
-            faces_seen = self.face_frames
-        who = ("No face seen clearly." if not faces_seen else
-               f"Unfamiliar face (closest: {ranked[0][0]} {ranked[0][1]:.2f})." if ranked
-               else "Unfamiliar face.")
+            reason = self.crisis.reason
+        who = ("An unfamiliar face is in view." if reason == "unfamiliar face"
+               else "The camera view is covered (no face visible).")
         caption = (f"⚠️ Abnormal outside activity detected ({time.strftime('%-I:%M %p')}).\n"
                    f"Loud noise ({loudest:.0f} dBFS) + motion outside + "
                    f"{covered:.0%} of the picture changed.\n{who}\n"
                    "(A hard knock can also cause this.)")
-        log.warning("ALERT: abnormal outside activity (noise %.0f dBFS, %.0f%% covered)",
-                    loudest, covered * 100)
+        log.warning("ALERT: abnormal outside activity (noise %.0f dBFS, %.0f%% covered, %s)",
+                    loudest, covered * 100, reason)
         self._send(caption, image)
+
+    def _send_cover(self, why) -> None:
+        """Camera covered or black for COVER_S: ALWAYS alert (familiar or not)."""
+        with self._lock:
+            photo = self.clear_image
+        caption = (f"📷 Camera {'blacked out' if why == 'blacked out' else 'covered'} "
+                   f"({time.strftime('%-I:%M %p')}).\n"
+                   f"It can't see for {alerts.COVER_S}+ seconds "
+                   f"({'too dark' if why == 'blacked out' else 'something is on the lens'}).\n"
+                   "(Photo: the last clear view before that.)")
+        log.warning("ALERT: camera %s", why)
+        self._send(caption, photo)
+
+    def _door_opened(self, decision, photo) -> None:
+        """The door just opened: log who was at the door before; a stranger
+        -> Telegram."""
+        log.info("door opened: %s", {
+            "familiar": "a familiar face was at the door just before",
+            "unfamiliar face": "an UNFAMILIAR face was at the door just before",
+            "no face": "nobody was seen at the door before"}[decision])
+        if decision not in alerts.EntryWatcher.ALERT:
+            return
+        caption = (f"🚪 Door opened, and an unfamiliar face was at the door just before "
+                   f"({time.strftime('%-I:%M %p')}).\n"
+                   "(Photo: the unfamiliar face, before the door opened.)")
+        log.warning("ALERT: door opened after an unfamiliar face")
+        self._send(caption, photo)
 
     def _send(self, caption, snapshot) -> None:
         if self.telegram is None or not self.telegram.enabled:
@@ -891,6 +950,7 @@ def main() -> None:
         thread.start()
         return thread
 
+    entry = alerts.EntryWatcher()    # door opened: who was at the door before?
     workers = [start_worker("door", door_loop, screen, main_thread)]
 
     # Telegram alerts (needs TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in secrets.env)
@@ -912,12 +972,16 @@ def main() -> None:
     log.info("let-in learning %s; microphone %s", "on" if closet.ready else "off",
              mic.device or "NOT FOUND (speech and loud noises can't be checked)")
     log.info("abnormal-activity check %s (noise >= %.0f dBFS + outside motion + "
-             ">= %.0f%% of the picture changed)", "on" if mic.available else "off",
+             ">= %.0f%% of the picture changed + unfamiliar face or view covered)", "on" if mic.available else "off",
              alerts.LOUD_DB, alerts.BIG_COVERAGE * 100)
 
     # Face recognition + Rule 1 (needs the models and the gallery).
     visits = Visits(screen, main_thread, telegram, presence_meter, pending=pending,
-                    mic=mic if mic.available else None)
+                    mic=mic if mic.available else None, entry=entry)
+    log.info("door-opened log on (door = picture slides %d+ px, or closet; "
+             "Telegram only after an unfamiliar face)", alerts.SWING_PX)
+    log.info("covered-camera check on (sharpness < %d or brightness < %d for %d s)",
+             alerts.COVER_SHARPNESS, alerts.COVER_DARK, alerts.COVER_S)
     try:
         watcher = faces.FaceWatcher(on_result=visits.add, presence=presence_meter,
                                     closet=closet)

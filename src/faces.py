@@ -21,6 +21,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+import motion
+
 DATA_DIR = os.path.expanduser("~/.local/share/peephole")
 MODELS_DIR = os.path.join(DATA_DIR, "models")
 FACES_DIR = os.path.join(DATA_DIR, "faces")        # faces/<Name>/<photo>.jpg
@@ -33,6 +35,7 @@ RECOGNIZER_MODEL = os.path.join(MODELS_DIR, "face_recognition_sface_2021dec.onnx
 DETECT_SCORE = 0.8        # how sure YuNet must be that a box is a face
 MIN_FACE_PX = 60          # photos: smaller faces are too blurry to recognize well
 LIVE_MIN_FACE_PX = 100    # door camera: smaller (far away) faces gave wrong answers
+MOTION_GAP_S = 1.5          # frames further apart than this aren't compared
                           # in testing (a 64 px face scored "unfamiliar"), so skip them
 MAX_SIDE = 1280           # shrink big photos first (faster, same accuracy)
 # Similarity zones (cosine, -1..1). PROVISIONAL: to be tuned with real data
@@ -211,6 +214,7 @@ class FrameInfo:
     coverage: float | None      # share of the picture covered (presence)
     closet: bool                # the door is open (camera sees the closet)
     image: np.ndarray           # the upright frame
+    motion: object = None       # motion.Motion: slide since last frame, sharpness...
 
 
 class FaceWatcher:
@@ -229,6 +233,8 @@ class FaceWatcher:
         self.presence = presence         # a PresenceMeter (optional)
         self.closet = closet             # a ClosetDetector (optional)
         self._queue = queue.Queue(maxsize=1)
+        self._previous = None            # small gray picture of the last frame...
+        self._previous_at = 0.0          # ...and when (for the door-slide measure)
 
     def submit(self, frame) -> None:
         try:
@@ -255,7 +261,14 @@ class FaceWatcher:
         # while the door is open (the camera then looks inside).
         coverage = (self.presence.coverage(image)
                     if self.presence and not closet else None)
-        return FrameInfo(self.recognize(image), coverage, closet, image)
+        # Slide since the previous frame - only if that frame is recent (after
+        # the camera was off, the "previous" picture is from another time).
+        now = time.monotonic()
+        previous = self._previous if now - self._previous_at <= MOTION_GAP_S else None
+        moved, self._previous = motion.measure(image, previous)
+        moved.gap = now - self._previous_at if previous is not None else 0.0
+        self._previous_at = now
+        return FrameInfo(self.recognize(image), coverage, closet, image, moved)
 
     def run_forever(self) -> None:
         while True:

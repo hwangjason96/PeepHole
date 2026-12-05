@@ -26,7 +26,11 @@ While the camera is on for Rule 1:
   let-in. After **10 let-ins** Telegram asks *"Add as familiar?"*, and you
   reply with a name.
 - **Abnormal outside activity**: a Telegram photo alert, *"⚠️ Abnormal
-  outside activity detected"*, when all three happen within 10 s (see below).
+  outside activity detected"*, when these happen together within 10 s (see below).
+- **Door opened**: every opening is logged with who was at the door just
+  before. A Telegram photo alert only when that was an unfamiliar face (see below).
+- **Camera covered or blacked out**: a Telegram alert, always (familiar or
+  not), when the camera can't see for 3+ seconds (see below).
 
 ### Abnormal outside activity
 
@@ -35,10 +39,13 @@ While the camera is on for Rule 1:
 | Motion outside | outside PIR active in the last 10 s |
 | A very loud noise | loudest 30 ms of sound at **-8 dBFS** or more (quiet room about -48; soft knock -20 to -25; strong knock -11 to -13) |
 | Picture far from normal | **50%** or more of the picture different from the empty hallway (normal visits: 10-37%) |
+| **Who** | an **unfamiliar face** is in view (or a "Maybe X?" face: not confidently familiar), **or** the view is **covered by something that isn't a face** (a hand, a body, an object) |
 
-It doesn't alert:
-- if a **familiar face** is seen during the visit (no face seen still alerts:
-  someone may hide their face or cover the camera),
+So a familiar face filling the view (you at your own door) never counts, but a
+stranger showing up later in the same visit still does. The message says
+which one it was.
+
+It also doesn't alert:
 - for **15 s after your door was open** (the closet was in view). This covers
   you leaving and slamming the door. The time is remembered across visits,
   because the door opens before the outside visit starts.
@@ -46,6 +53,62 @@ It doesn't alert:
 
 A very hard knock right at the door can reach the threshold (one test hit
 -3 dBFS), so the message says *"A hard knock can also cause this."*
+
+### Door opened
+
+The noise alert only catches *loud* scenes. This one notices every door
+opening, loud or quiet, and records who was at the door just before.
+
+**How it knows the door moved:** the camera is mounted on the door, so when
+the door swings, the camera turns with it and the **whole picture slides
+sideways** at once. A person walking past only changes part of the picture.
+`src/motion.py` compares each frame with the one before (`cv2.phaseCorrelate`)
+and measures the slide and how sure it is. Door = **2+ frames within 4 s
+sliding 8+ px with confidence 0.5+**. Measured: door swings slid 9-20 px
+(confidence 0.5-0.8); walking past slid at most 7.5 px (confidence ~0).
+A door held open still counts through the closet check.
+
+(The first version used only the closet colours. A walk-through keeps the
+door open for 1-2 s with your body in the way, so the closet score only reached
+0.30-0.63, too close to a person in the hallway at 0.26-0.28.)
+
+Who was at the door (outside) just before it opened:
+
+| Seen outside since the door's last opening (max 60 s) | Logged as | Telegram? |
+|---|---|---|
+| A **familiar face** | `a familiar face was at the door just before` | no |
+| **Only** unfamiliar (or "Maybe X?") faces | `an UNFAMILIAR face was at the door just before` | **yes**, with that face |
+| Nobody (e.g. you leaving: the camera faces out) | `nobody was seen at the door before` | no |
+
+Details:
+- Faces count only if seen **since the door last opened**. Your face from
+  when you came home doesn't vouch for whoever opens it next.
+- A familiar face wins: if you were seen, your bad-angle frames (live test:
+  your own face scored 0.29-0.37 while moving fast through the door, a second
+  after a good 0.5) don't trigger an alert.
+- Letting a guest in still sends a message: you're inside, so the camera
+  (facing out) only sees them.
+- Door detection catches most openings, sometimes only at the end of the
+  swing (the fast part blurs). Every notable slide is logged
+  (`slide +12.3 px (sure 0.56, ...)`) so a miss can be checked later. A lower
+  threshold was tested on recordings: someone turning around close to the
+  camera then looked like a door swing, so it stays at 8 px / 0.5.
+
+Why it doesn't say "opened from inside / outside": the first version tried,
+using the inside motion sensor and the sonar. But the door swings inward
+toward them, so they fire on every opening, including someone coming in from
+outside (live test: 0 of 2 right).
+
+### Camera covered or blacked out
+
+Always alerts (familiar or not). Covered = **sharpness under 8** or
+**brightness under 20**, lasting **3+ seconds**. Then it re-arms after 10 s
+of clear view. The photo is the last clear view before it was covered.
+
+Why sharpness: a hand or sleeve ON the lens is far out of focus. Measured
+sharpness: hand/sleeve 2-5, hallway 50-84, you standing very close 29-100,
+quick-movement blur 6.7+ for single frames (hence the 3 seconds). Brightness
+didn't help for a hand: light leaks around it and the camera brightens itself.
 
 Also:
 
@@ -86,8 +149,10 @@ src/
   peephole.py      main program: sensors, Rule 1 / Rule 2, screen, camera, visits
   faces.py         face detection (YuNet) + recognition (SFace), the gallery
   presence.py      "how much of the picture is covered" vs the empty hallway
-  alerts.py        the 2-minute unfamiliar timer + abnormal-activity check
+  alerts.py        the 2-minute unfamiliar timer, abnormal-activity check,
+                   door-opened log, door swing, covered camera
   sound.py         the shared microphone (loudness + speech numbers)
+  motion.py        camera measurements: door slide, sharpness, brightness
   letin.py         let-in signals: closet, pending visitors
   desk.py          Telegram questions and your answers
   telegram_bot.py  small Telegram Bot API client
@@ -129,6 +194,8 @@ python3 tools/sensor_check.py [seconds]      # PIRs + distance, live
 python3 tools/camera_check.py [out.jpg]      # take one picture
 python3 tools/mic_check.py [seconds]         # talk, clap or knock: shows dBFS + "VERY LOUD"
 DISPLAY=:0 QT_QPA_PLATFORM=xcb python3 tools/screen_check.py [cycles]
+python3 tools/motion_watch.py [seconds]      # slide, sharpness, brightness per frame
+python3 tools/closet_watch.py [seconds]      # closet score per frame
 ```
 
 **Setup** (run once, or again if something changes)
@@ -146,7 +213,8 @@ python3 tools/crime_check.py [--example]     # see the crime data now
 
 ```bash
 python3 tools/test_logic.py      # Rule 2 timing
-python3 tools/test_alerts.py     # 2-minute timer, abnormal activity (incl. you leaving)
+python3 tools/test_alerts.py     # 2-minute timer, abnormal activity, door opened,
+                                 # door swing, covered camera
 python3 tools/test_letin.py      # speech, closet, let-in counting
 python3 tools/test_crime.py      # crime parsing and distances
 ```
