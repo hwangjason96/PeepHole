@@ -10,6 +10,10 @@ WorkingDirectory=%h/Desktop/PeepHole
 Environment=WAYLAND_DISPLAY=wayland-0
 # The camera window uses Qt through XWayland (Qt's Wayland plugin isn't installed).
 Environment=DISPLAY=:0 QT_QPA_PLATFORM=xcb
+# Private settings (HEALTHCHECK_URL, later the Telegram token). Kept OUTSIDE
+# the project folder so they can never end up in git. The "-" means the
+# file is optional: Peephole still runs without it.
+EnvironmentFile=-%h/.config/peephole/secrets.env
 # If it crashes, start it again after 5 s.
 Restart=on-failure
 RestartSec=5
