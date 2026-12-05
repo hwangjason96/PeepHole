@@ -36,9 +36,11 @@ from PyQt5.QtGui import QColor, QFont, QPainter
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 import crime
+import faces
 
 # ---- Settings (pins match README.md) -----------------------------------
 PIR_INSIDE_PIN = 27
+PIR_OUTSIDE_PIN = 22
 SONAR_TRIG_PIN = 23
 SONAR_ECHO_PIN = 24
 DISPLAY_OUTPUT = "DSI-2"   # the Touch Display 2, as the Pi names it
@@ -53,6 +55,8 @@ NEAR_CONFIRM_S = 0         # must stay near this long before the screen turns on
 OFF_DELAY_S = 10           # screen stays on this long after they leave
 PIR_WARMUP_S = 60          # motion sensors give false alarms right after power-on
 CAMERA_SIZE = (1296, 972)  # preview resolution (a native mode of the OV5647)
+FACE_EVERY_S = 0.33        # send ~3 frames a second to face recognition
+OUTSIDE_IDLE_S = 15        # Rule 1: camera stops this long after motion/faces end
 HEARTBEAT_EVERY_S = 300    # "I'm alive" ping to Healthchecks.io every 5 minutes
 HEARTBEAT_RETRY_S = 30     # after a failed ping, try again this soon
 # Secrets (like HEALTHCHECK_URL) are NOT in this file. They live in
@@ -176,9 +180,13 @@ class Screen:
         self.picam2.configure(
             self.picam2.create_preview_configuration(main={"size": CAMERA_SIZE}))
         self.picam2.post_callback = self._on_frame
-        self.streaming = False
+        # Who needs the camera right now: "screen" (Rule 2) and/or "outside"
+        # (Rule 1). It streams while this set is not empty.
+        self.camera_users = set()
         self._timing = None
         self.crime_watch = None              # set by main() if home is configured
+        self.frame_sink = None               # set by main(): gets frames for faces
+        self._last_sent = 0.0
         # The camera view (keep_ar = never stretch) inside our window.
         self.view = QGlPicamera2(self.picam2, keep_ar=True)
         self.window = CameraWindow(self.view)
@@ -226,36 +234,69 @@ class Screen:
         if self._is_awake() != on:
             raise RuntimeError(f"display did not turn {'on' if on else 'off'}")
 
+    # ---- camera sharing (call these on the main thread) ----
+    def camera_on(self, user: str) -> bool:
+        """Start streaming if nobody else is using the camera.
+        Returns True if this call actually started it."""
+        started = not self.camera_users
+        self.camera_users.add(user)
+        if started:
+            self.picam2.start()
+        return started
+
+    def camera_off(self, user: str) -> None:
+        """Stop streaming once the last user is gone."""
+        if user in self.camera_users:
+            self.camera_users.discard(user)
+            if not self.camera_users:
+                self.picam2.stop()
+
+    # ---- Rule 2: screen + camera ----
     def on(self) -> None:
         start = time.monotonic()
         self._display(True)
         awake = time.monotonic()
-        self._timing = (start, awake)        # _on_frame logs the first frame
         # Crime info: read from the cache, so this is instant (no internet).
         self.window.top_panel.set_lines(self.crime_watch.lines() if self.crime_watch else [])
+        self.window.bottom_panel.set_lines([])
         self.window.showFullScreen()
-        self.picam2.start()                  # camera starts streaming
-        self.streaming = True
+        self._timing = (start, awake)        # _on_frame logs the first frame
+        if not self.camera_on("screen"):
+            self._timing = None              # camera was already running (Rule 1)
+            log.info("camera already running (outside motion)")
         log.info("SCREEN ON  (display + camera)")
 
+    def showing(self) -> bool:
+        return "screen" in self.camera_users
+
     def _on_frame(self, request) -> None:
-        """Picamera2 calls this for every frame (on its own thread)."""
+        """Picamera2 calls this for every frame. With a Qt preview, that happens
+        on the MAIN thread, so keep it quick: no face work here."""
         if self._timing is not None:
             start, awake = self._timing
             self._timing = None
             now = time.monotonic()
             log.info("camera showing after %.2f s (screen wake %.2f s, camera %.2f s)",
                      now - start, awake - start, now - awake)
+        # A few frames a second go to face recognition (it can't use all 28).
+        now = time.monotonic()
+        if self.frame_sink is not None and now - self._last_sent >= FACE_EVERY_S:
+            self._last_sent = now
+            # copy: the camera reuses this memory as soon as we return
+            self.frame_sink(request.make_array("main").copy())
 
     def off(self) -> None:
-        if self.streaming:
+        if self.showing():
             self.window.hide()
-            self.picam2.stop()               # camera stops streaming
-            self.streaming = False
+            self.camera_off("screen")        # keeps streaming if Rule 1 needs it
         self._display(False)
-        log.info("SCREEN OFF (display + camera)")
+        log.info("SCREEN OFF (display%s)",
+                 "; camera still on for outside motion" if self.camera_users else " + camera")
 
     def close(self) -> None:
+        if self.camera_users:
+            self.camera_users.clear()
+            self.picam2.stop()
         self.picam2.close()                  # give the camera back to the system
 
 
@@ -323,11 +364,24 @@ class MainThread(QObject):
     the door loop it feels like an ordinary function call."""
 
     _run = pyqtSignal(object)
+    _post = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         # BlockingQueuedConnection: queue it for the main thread, then wait.
         self._run.connect(self._execute, Qt.BlockingQueuedConnection)
+        # QueuedConnection: queue it and carry on without waiting.
+        self._post.connect(self._execute_later, Qt.QueuedConnection)
+
+    def _execute_later(self, fn) -> None:
+        try:
+            fn()
+        except Exception:
+            log.exception("main-thread job failed")
+
+    def post(self, fn) -> None:
+        """Run fn on the main thread soon; don't wait for it."""
+        self._post.emit(fn)
 
     def _execute(self, job) -> None:
         fn, result = job
@@ -371,16 +425,105 @@ def door_loop(screen: Screen, main_thread: MainThread) -> None:
         log.info("no motion and screen off")
 
 
+class Visits:
+    """Collects face recognition results while the camera runs.
+
+    - logs when the answer changes (not every frame),
+    - shows who it is in the screen's bottom panel when the screen is on,
+    - at the end of a Rule 1 visit, logs ONE summary using each person's best
+      score over the whole visit (one good frame beats many blurry ones)."""
+
+    def __init__(self, screen: Screen, main_thread: MainThread):
+        self.screen, self.main_thread = screen, main_thread
+        self._lock = threading.Lock()
+        self.last_face_at = 0.0
+        self._reset()
+
+    def _reset(self):
+        self.started_at = time.monotonic()
+        self.face_frames = 0
+        self.best = {}                   # name -> best similarity this visit
+        self.biggest_face = 0
+        self._last_answer = None
+
+    def start(self) -> None:
+        with self._lock:
+            self._reset()
+
+    def add(self, s) -> None:
+        """Called by the face worker thread for every processed frame."""
+        if s is None:
+            return
+        with self._lock:
+            self.last_face_at = s.at
+            self.face_frames += 1
+            self.biggest_face = max(self.biggest_face, s.face_px)
+            if s.name is not None:
+                self.best[s.name] = max(self.best.get(s.name, -1.0), s.best)
+            answer = (s.zone, s.name if s.zone != "unfamiliar" else None)
+            changed = answer != self._last_answer
+            self._last_answer = answer
+        if changed:
+            log.info("face: %s (best %s %.2f, second %.2f, face %d px)",
+                     label(s.zone, s.name), s.name, s.best, s.second, s.face_px)
+        if self.screen.showing():
+            lines = [label(s.zone, s.name), f"match {s.best:.2f}"]
+            self.main_thread.post(lambda: self.screen.window.bottom_panel.set_lines(lines))
+
+    def face_seen_within(self, seconds: float) -> bool:
+        return time.monotonic() - self.last_face_at < seconds
+
+    def end(self) -> None:
+        with self._lock:
+            seconds = time.monotonic() - self.started_at
+            if not self.face_frames:
+                log.info("visit ended after %.0f s: no face seen", seconds)
+                return
+            ranked = sorted(self.best.items(), key=lambda kv: kv[1], reverse=True)
+            name, best = ranked[0] if ranked else (None, -1.0)
+            second = ranked[1][1] if len(ranked) > 1 else -1.0
+            zone, _ = faces.decide(name, best, second)
+            log.info("visit ended after %.0f s: %s | %d face frames, biggest face %d px, "
+                     "best scores: %s", seconds, label(zone, name), self.face_frames,
+                     self.biggest_face, ", ".join(f"{n} {v:.2f}" for n, v in ranked))
+
+
+def label(zone: str, name) -> str:
+    return {"familiar": f"{name}", "ask": f"Maybe {name}?",
+            "unfamiliar": "Unfamiliar face"}[zone]
+
+
+def outside_loop(screen: Screen, main_thread: MainThread, visits: Visits) -> None:
+    """Rule 1: outside motion -> camera on (screen stays OFF) -> recognize.
+    Keeps running while there's motion or a face; stops OUTSIDE_IDLE_S after."""
+    outside = DigitalInputDevice(PIR_OUTSIDE_PIN, pull_up=False)
+    wait_for_pir_warmup()
+    while True:
+        outside.wait_for_active()          # sleeps, no CPU, until motion outside
+        log.info("outside motion: camera on (screen off)")
+        visits.start()
+        main_thread.call(lambda: screen.camera_on("outside"))
+        last_activity = time.monotonic()
+        while time.monotonic() - last_activity < OUTSIDE_IDLE_S:
+            if outside.is_active or visits.face_seen_within(2):
+                last_activity = time.monotonic()
+            time.sleep(0.5)
+        main_thread.call(lambda: screen.camera_off("outside"))
+        visits.end()
+        log.info("outside quiet: camera off%s",
+                 "" if not screen.camera_users else " (still on for the screen)")
+
+
 class Heartbeat:
     """Tells Healthchecks.io "Peephole is alive" every HEARTBEAT_EVERY_S.
 
     If the pings stop (power cut, crash, frozen Pi, no internet), Healthchecks
-    notices and alerts you. If the door loop has died, we ping /fail so you
-    hear about it right away instead of waiting for the silence."""
+    notices and alerts you. If one of our worker threads has died, we ping
+    /fail so you hear about it right away instead of waiting for the silence."""
 
-    def __init__(self, door_thread: threading.Thread):
+    def __init__(self, threads: list):
         self.url = os.environ.get("HEALTHCHECK_URL", "").strip()
-        self.door_thread = door_thread
+        self.threads = threads
         self.last_ok = None              # did the last ping work? (log changes only)
         if self.url:
             log.info("heartbeat on, every %d s", HEARTBEAT_EVERY_S)
@@ -392,7 +535,7 @@ class Heartbeat:
         """Runs on the main thread (so it also proves Qt is still responsive)."""
         if not self.url:
             return
-        healthy = self.door_thread.is_alive()
+        healthy = all(t.is_alive() for t in self.threads)
         url = self.url if healthy else self.url + "/fail"
         # The request runs on its own short-lived thread: a slow network
         # must never freeze the screen.
@@ -408,7 +551,7 @@ class Heartbeat:
             error = type(e).__name__     # never log the URL: it is a secret
         if ok != self.last_ok:           # log only when it changes
             if ok:
-                log.info("heartbeat sent (%s)", "healthy" if healthy else "FAIL: door loop died")
+                log.info("heartbeat sent (%s)", "healthy" if healthy else "FAIL: a worker thread died")
             else:
                 log.warning("heartbeat could not be sent (%s); retrying every %d s",
                             error, HEARTBEAT_RETRY_S)
@@ -454,18 +597,36 @@ def main() -> None:
     tick.timeout.connect(lambda: None)
     tick.start(200)
 
-    def run_door_loop():
-        try:
-            door_loop(screen, main_thread)
-        except Exception:
-            log.exception("door loop crashed")
-            exit_code["code"] = 1   # non-zero exit -> systemd restarts us
-            main_thread.call(app.quit)
+    def start_worker(name: str, fn, *args) -> threading.Thread:
+        """Run fn on a background thread. If it crashes, quit with an error
+        code so systemd restarts all of Peephole cleanly."""
+        def run():
+            try:
+                fn(*args)
+            except Exception:
+                log.exception("%s thread crashed", name)
+                exit_code["code"] = 1   # non-zero exit -> systemd restarts us
+                main_thread.call(app.quit)
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        thread.start()
+        return thread
 
-    door_thread = threading.Thread(target=run_door_loop, name="door", daemon=True)
-    door_thread.start()
+    workers = [start_worker("door", door_loop, screen, main_thread)]
 
-    heartbeat = Heartbeat(door_thread)
+    # Face recognition + Rule 1 (needs the models and the gallery).
+    visits = Visits(screen, main_thread)
+    try:
+        watcher = faces.FaceWatcher(on_result=visits.add)
+    except Exception as e:
+        log.warning("face recognition off (%s): run tools/enroll.py first", e)
+    else:
+        log.info("face recognition on (%s)", ", ".join(
+            f"{n}: {len(v)} photos" for n, v in watcher.gallery.people.items()) or "gallery empty")
+        screen.frame_sink = watcher.submit
+        workers.append(start_worker("faces", watcher.run_forever))
+    workers.append(start_worker("outside", outside_loop, screen, main_thread, visits))
+
+    heartbeat = Heartbeat(workers)
     heartbeat.beat()                       # one right away at startup
     heartbeat_timer = QTimer()
     heartbeat_timer.timeout.connect(heartbeat.beat)

@@ -13,6 +13,9 @@ which only your user can read. Nothing here is uploaded anywhere.
 """
 
 import os
+import queue
+import time
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -157,3 +160,54 @@ def enroll_folder(engine: FaceEngine, folder: str):
         report.append(f"  {file}: OK (face {face_size(face)} px, "
                       f"detector score {face[14]:.2f}{extra})")
     return embeddings, report
+
+
+# ---- Live recognition on camera frames -------------------------------------
+@dataclass
+class Sighting:
+    """One recognized face in one camera frame."""
+    zone: str          # "familiar", "ask" or "unfamiliar"
+    name: str | None   # best-matching familiar person (even if not sure)
+    best: float        # similarity to that person
+    second: float      # similarity to the runner-up
+    face_px: int       # face size in pixels (bigger = closer, more reliable)
+    at: float          # time.monotonic() when it was seen
+
+
+class FaceWatcher:
+    """Background worker: camera frames in, Sightings out.
+
+    submit() never blocks: the queue holds ONE frame, and if the worker is
+    still busy, the new frame is simply dropped. So the camera never waits
+    for face recognition, and frames can't pile up in memory."""
+
+    def __init__(self, on_result, rotate=cv2.ROTATE_90_CLOCKWISE):
+        self.engine = FaceEngine()
+        self.gallery = Gallery.load()
+        self.on_result = on_result       # called with a Sighting, or None (no face)
+        self.rotate = rotate             # the camera is mounted sideways
+        self._queue = queue.Queue(maxsize=1)
+
+    def submit(self, frame) -> None:
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            pass                         # busy: skip this frame
+
+    def process(self, frame):
+        """One camera frame (Picamera2's XBGR8888 = R, G, B, unused) -> Sighting/None."""
+        image = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)   # OpenCV wants B, G, R
+        if self.rotate is not None:
+            image = cv2.rotate(image, self.rotate)        # faces must be upright
+        image = FaceEngine.shrink(image)
+        found = [f for f in self.engine.detect(image) if face_size(f) >= MIN_FACE_PX]
+        if not found:
+            return None
+        face = found[0]                                    # the biggest (closest) one
+        name, best, second = self.gallery.match(self.engine.embed(image, face))
+        zone, _ = decide(name, best, second)
+        return Sighting(zone, name, best, second, face_size(face), time.monotonic())
+
+    def run_forever(self) -> None:
+        while True:
+            self.on_result(self.process(self._queue.get()))
