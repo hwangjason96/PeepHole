@@ -14,6 +14,7 @@ which only your user can read. Nothing here is uploaded anywhere.
 
 import os
 import queue
+import threading
 import time
 from dataclasses import dataclass
 
@@ -92,15 +93,20 @@ class Gallery:
 
     def __init__(self):
         self.people = {}
+        # The face thread reads the gallery while the Telegram thread may add
+        # to it: a lock makes sure they never touch it at the same moment.
+        self._lock = threading.RLock()
 
     def add(self, name: str, embedding: np.ndarray) -> None:
-        self.people.setdefault(name, []).append(embedding)
+        with self._lock:
+            self.people.setdefault(name, []).append(embedding)
 
     def save(self, path: str = GALLERY_FILE) -> None:
         names, vectors = [], []
-        for name, embs in self.people.items():
-            names += [name] * len(embs)
-            vectors += embs
+        with self._lock:
+            for name, embs in self.people.items():
+                names += [name] * len(embs)
+                vectors += embs
         tmp = path + ".tmp.npz"
         np.savez(tmp, names=np.array(names), vectors=np.array(vectors))
         os.replace(tmp, path)          # all-or-nothing
@@ -118,8 +124,9 @@ class Gallery:
     def match(self, embedding: np.ndarray):
         """Best person, their similarity, and the second-best person's.
         Each person's score = their best-matching stored embedding."""
-        scores = sorted(((max(float(np.dot(embedding, e)) for e in embs), name)
-                         for name, embs in self.people.items()), reverse=True)
+        with self._lock:
+            scores = sorted(((max(float(np.dot(embedding, e)) for e in embs), name)
+                             for name, embs in self.people.items()), reverse=True)
         if not scores:
             return None, -1.0, -1.0
         best_score, best_name = scores[0]
@@ -184,6 +191,26 @@ class Sighting:
     second: float      # similarity to the runner-up
     face_px: int       # face size in pixels (bigger = closer, more reliable)
     at: float          # time.monotonic() when it was seen
+    emb: np.ndarray = None   # the face's embedding (for learning / pending visitors)
+    crop: np.ndarray = None  # the face with some margin (for Telegram + photos)
+
+
+def face_crop(image, face, margin: float = 0.6):
+    """The face box plus 60% on every side: enough context for a photo, and
+    big enough to be re-detected if it's later used for enrollment."""
+    x, y, w, h = (int(v) for v in face[:4])
+    m = int(margin * max(w, h))
+    H, W = image.shape[:2]
+    return image[max(0, y - m):min(H, y + h + m), max(0, x - m):min(W, x + w + m)].copy()
+
+
+@dataclass
+class FrameInfo:
+    """Everything the face worker learned from one camera frame."""
+    sighting: Sighting | None   # the biggest face, recognized (or None)
+    coverage: float | None      # share of the picture covered (presence)
+    closet: bool                # the door is open (camera sees the closet)
+    image: np.ndarray           # the upright frame
 
 
 class FaceWatcher:
@@ -193,11 +220,14 @@ class FaceWatcher:
     still busy, the new frame is simply dropped. So the camera never waits
     for face recognition, and frames can't pile up in memory."""
 
-    def __init__(self, on_result, rotate=cv2.ROTATE_90_CLOCKWISE):
+    def __init__(self, on_result, rotate=cv2.ROTATE_90_CLOCKWISE, presence=None,
+                 closet=None):
         self.engine = FaceEngine()
         self.gallery = Gallery.load()
-        self.on_result = on_result       # called with a Sighting, or None (no face)
+        self.on_result = on_result       # called with a FrameInfo per frame
         self.rotate = rotate             # the camera is mounted sideways
+        self.presence = presence         # a PresenceMeter (optional)
+        self.closet = closet             # a ClosetDetector (optional)
         self._queue = queue.Queue(maxsize=1)
 
     def submit(self, frame) -> None:
@@ -206,16 +236,26 @@ class FaceWatcher:
         except queue.Full:
             pass                         # busy: skip this frame
 
-    def process(self, frame):
-        """One camera frame -> Sighting, or None if no big-enough face."""
-        image = upright_bgr(frame, self.rotate)
+    def recognize(self, image):
+        """Upright image -> Sighting, or None if no big-enough face."""
         found = [f for f in self.engine.detect(image) if face_size(f) >= LIVE_MIN_FACE_PX]
         if not found:
             return None
         face = found[0]                                    # the biggest (closest) one
-        name, best, second = self.gallery.match(self.engine.embed(image, face))
+        emb = self.engine.embed(image, face)
+        name, best, second = self.gallery.match(emb)
         zone, _ = decide(name, best, second)
-        return Sighting(zone, name, best, second, face_size(face), time.monotonic())
+        return Sighting(zone, name, best, second, face_size(face), time.monotonic(),
+                        emb, face_crop(image, face))
+
+    def process(self, frame) -> FrameInfo:
+        image = upright_bgr(frame, self.rotate)
+        closet = bool(self.closet and self.closet.is_closet(image))
+        # Presence compares with the HALLWAY picture, so it means nothing
+        # while the door is open (the camera then looks inside).
+        coverage = (self.presence.coverage(image)
+                    if self.presence and not closet else None)
+        return FrameInfo(self.recognize(image), coverage, closet, image)
 
     def run_forever(self) -> None:
         while True:

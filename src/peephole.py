@@ -35,8 +35,14 @@ from PyQt5.QtCore import QObject, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+import alerts
 import crime
+import cv2
 import faces
+import letin
+import presence
+from desk import Desk
+from telegram_bot import Telegram
 
 # ---- Settings (pins match README.md) -----------------------------------
 PIR_INSIDE_PIN = 27
@@ -56,6 +62,7 @@ PIR_WARMUP_S = 60          # motion sensors give false alarms right after power-
 CAMERA_SIZE = (1296, 972)  # preview resolution (a native mode of the OV5647)
 FACE_EVERY_S = 0.33        # send ~3 frames a second to face recognition
 OUTSIDE_IDLE_S = 15        # Rule 1: camera stops this long after motion/faces end
+MAX_VISIT_S = 15 * 60      # Rule 1 safety limit (e.g. if lighting fools coverage)
 DISPLAY_GUARD_S = 30       # every 30 s: display awake but shouldn't be? sleep it
                            # (0 = guard off, e.g. to use the desktop on the Pi)
 HEARTBEAT_EVERY_S = 300    # "I'm alive" ping to Healthchecks.io every 5 minutes
@@ -497,10 +504,17 @@ class Visits:
     - at the end of a Rule 1 visit, logs ONE summary using each person's best
       score over the whole visit (one good frame beats many blurry ones)."""
 
-    def __init__(self, screen: Screen, main_thread: MainThread):
+    def __init__(self, screen: Screen, main_thread: MainThread, telegram=None,
+                 presence_meter=None, desk=None, pending=None):
         self.screen, self.main_thread = screen, main_thread
+        self.telegram = telegram             # Telegram, or None
+        self.presence = presence_meter       # PresenceMeter, or None
+        self.desk = desk                     # Desk (Telegram questions), or None
+        self.pending = pending               # letin.PendingVisitors, or None
         self._lock = threading.Lock()
         self.last_face_at = 0.0
+        self.last_present_at = 0.0
+        self.active = False                  # a Rule 1 visit is in progress
         self._reset()
 
     def _reset(self):
@@ -509,13 +523,65 @@ class Visits:
         self.best = {}                   # name -> best similarity this visit
         self.biggest_face = 0
         self._last_answer = None
+        self.tracker = alerts.LingerTracker()
+        self.snapshot = None             # photo for the alert: biggest face, or latest
+        self.last_image = None
+        self.last_coverage = None
+        self.last_closet = False
+        self._was_present = False
+        # "Let in" signals for this visit
+        self.door_open_at = None         # when the camera first saw the closet
+        self.closet_face = None          # biggest face seen in front of the closet
+        self.speech = None               # letin.SpeechListener started at door open
+        self.ask_face = None             # best "Maybe X?" face seen outside
 
     def start(self) -> None:
         with self._lock:
             self._reset()
+            self.active = True
 
-    def add(self, s) -> None:
+    def add(self, info) -> None:
         """Called by the face worker thread for every processed frame."""
+        s, coverage, closet, image = info.sighting, info.coverage, info.closet, info.image
+        now = time.monotonic()
+        # Presence/alerts are about someone OUTSIDE: not while the door is open.
+        present = not closet and (s is not None or (
+            coverage is not None and coverage >= presence.PRESENT_COVERAGE))
+        door_opened = False
+        with self._lock:
+            self.last_image, self.last_coverage, self.last_closet = image, coverage, closet
+            if closet and self.active:
+                if self.door_open_at is None:
+                    self.door_open_at, door_opened = now, True
+                    self.tracker.familiar = True     # you answered the door: no alert
+                    if self.pending is not None:
+                        self.speech = letin.SpeechListener()
+                        self.speech.start()          # listen for talking (30 s)
+                if s is not None and (self.closet_face is None
+                                      or s.face_px > self.closet_face.face_px):
+                    self.closet_face = s
+            if (s is not None and not closet and s.zone == "ask"
+                    and (self.ask_face is None or s.best > self.ask_face.best)):
+                self.ask_face = s
+            if present:
+                self.last_present_at = now
+                # Alert photo: the frame with the biggest face so far, else the latest.
+                if s is not None and s.face_px >= self.biggest_face:
+                    self.snapshot = image
+                elif self.snapshot is None or not self.face_frames:
+                    self.snapshot = image
+            presence_changed = present != self._was_present
+            self._was_present = present
+            alert = self.active and self.tracker.update(
+                now, present, s is not None and s.zone == "familiar")
+        if door_opened:
+            log.info("door opened (camera sees the closet)%s",
+                     ": listening for speech" if self.speech else "")
+        if presence_changed:
+            log.info("%s", "someone in view" + (f" (coverage {coverage:.0%})"
+                     if coverage is not None else "") if present else "view clear")
+        if alert:
+            self._send_alert()
         if s is None:
             return
         with self._lock:
@@ -537,19 +603,94 @@ class Visits:
     def face_seen_within(self, seconds: float) -> bool:
         return time.monotonic() - self.last_face_at < seconds
 
+    def present_within(self, seconds: float) -> bool:
+        return time.monotonic() - self.last_present_at < seconds
+
+    def _send_alert(self) -> None:
+        """Unfamiliar person for ALERT_AFTER_S: photo + text to Telegram.
+        Sent from its own short-lived thread (slow internet must not block)."""
+        with self._lock:
+            minutes = self.tracker.present_for(time.monotonic()) / 60
+            ranked = sorted(self.best.items(), key=lambda kv: kv[1], reverse=True)
+            snapshot = self.snapshot
+        who = (f"Closest familiar match: {ranked[0][0]} {ranked[0][1]:.2f} (not confident)"
+               if ranked else "No face seen clearly.")
+        caption = (f"🚪 Someone unfamiliar has been at your door for "
+                   f"{minutes:.0f} min ({time.strftime('%-I:%M %p')}).\n{who}")
+        log.warning("ALERT: unfamiliar person at the door for %.1f min", minutes)
+        if self.telegram is None or not self.telegram.enabled:
+            log.warning("alert NOT sent: Telegram isn't set up")
+            return
+
+        def send():
+            ok = False
+            if snapshot is not None:
+                encoded, jpeg = cv2.imencode(".jpg", snapshot, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                ok = encoded and self.telegram.send_photo(jpeg.tobytes(), caption)
+            if not ok:
+                ok = self.telegram.send_text(caption)   # at least the text
+            log.info("alert %s", "sent to Telegram" if ok else "could not be sent")
+        threading.Thread(target=send, name="alert", daemon=True).start()
+
     def end(self) -> None:
         with self._lock:
+            self.active = False
             seconds = time.monotonic() - self.started_at
+            # Teach the presence meter what "empty" looks like: the last frame,
+            # if nobody has been in it for a while (camera stops 15 s after
+            # the last activity, so the end of a visit is usually empty).
+            empty = (self.last_image is not None and not self.face_seen_within(10)
+                     and not self.last_closet          # door shut: hallway view
+                     and (self.last_coverage is None
+                          or self.last_coverage < presence.PRESENT_COVERAGE
+                          or seconds >= MAX_VISIT_S))
+            if empty and self.presence is not None:
+                self.presence.set_background(self.last_image)
+                log.info("empty-hallway picture updated")
+            # What the let-in / question checks need (they run after the lock)
+            door_open_at, closet_face, speech = self.door_open_at, self.closet_face, self.speech
+            ask_face = self.ask_face
+            zone = None
             if not self.face_frames:
                 log.info("visit ended after %.0f s: no face seen", seconds)
-                return
-            ranked = sorted(self.best.items(), key=lambda kv: kv[1], reverse=True)
-            name, best = ranked[0] if ranked else (None, -1.0)
-            second = ranked[1][1] if len(ranked) > 1 else -1.0
-            zone, _ = faces.decide(name, best, second)
-            log.info("visit ended after %.0f s: %s | %d face frames, biggest face %d px, "
-                     "best scores: %s", seconds, label(zone, name), self.face_frames,
-                     self.biggest_face, ", ".join(f"{n} {v:.2f}" for n, v in ranked))
+            else:
+                ranked = sorted(self.best.items(), key=lambda kv: kv[1], reverse=True)
+                name, best = ranked[0] if ranked else (None, -1.0)
+                second = ranked[1][1] if len(ranked) > 1 else -1.0
+                zone, _ = faces.decide(name, best, second)
+                log.info("visit ended after %.0f s: %s | %d face frames, biggest face %d px, "
+                         "best scores: %s", seconds, label(zone, name), self.face_frames,
+                         self.biggest_face, ", ".join(f"{n} {v:.2f}" for n, v in ranked))
+        # Waiting for the speech result can take up to 30 s: do it on its own
+        # thread so the next visit isn't delayed.
+        threading.Thread(target=self._after_visit, name="learn", daemon=True,
+                         args=(door_open_at, closet_face, speech, ask_face, zone)).start()
+
+    def _after_visit(self, door_open_at, closet_face, speech, ask_face, zone) -> None:
+        """Your two learning rules, checked once per visit."""
+        letin_counted = False
+        if door_open_at is not None and self.pending is not None:
+            talked = speech.wait(letin.SPEECH_WINDOW_S + 10) if speech else 0.0
+            if closet_face is None:
+                log.info("let-in check: door opened, but no face in front of the closet")
+            elif talked < letin.SPEECH_NEEDED_S:
+                log.info("let-in check: door + face, but no talking heard (%.1f s)", talked)
+            elif closet_face.zone == "familiar":
+                log.info("let in: %s (already familiar; %.1f s of talking)",
+                         closet_face.name, talked)
+                letin_counted = True
+            else:
+                pid, count = self.pending.record_letin(closet_face.emb, closet_face.crop)
+                letin_counted = True
+                log.info("let in: unfamiliar visitor %s, now %d/%d times (%.1f s of talking)",
+                         pid, count, letin.LETINS_TO_FAMILIAR, talked)
+                if (count >= letin.LETINS_TO_FAMILIAR and self.desk is not None
+                        and not self.pending.meta(pid).get("asked")):
+                    self.desk.ask_promote(pid, count)
+        # "Maybe X?" -> ask you (only if the visit wasn't settled otherwise)
+        if (ask_face is not None and zone == "ask" and not letin_counted
+                and self.desk is not None):
+            self.desk.ask_maybe(ask_face.name, ask_face.best, ask_face.emb, ask_face.crop)
 
 
 def label(zone: str, name) -> str:
@@ -559,7 +700,9 @@ def label(zone: str, name) -> str:
 
 def outside_loop(screen: Screen, main_thread: MainThread, visits: Visits) -> None:
     """Rule 1: outside motion -> camera on (screen stays OFF) -> recognize.
-    Keeps running while there's motion or a face; stops OUTSIDE_IDLE_S after."""
+    Keeps running while there's motion, a face, or someone covering the
+    picture (a person standing still doesn't trigger a motion sensor);
+    stops OUTSIDE_IDLE_S after all three end, or after MAX_VISIT_S."""
     outside = DigitalInputDevice(PIR_OUTSIDE_PIN, pull_up=False)
     wait_for_pir_warmup()
     while True:
@@ -567,10 +710,14 @@ def outside_loop(screen: Screen, main_thread: MainThread, visits: Visits) -> Non
         log.info("outside motion: camera on (screen off)")
         visits.start()
         main_thread.call(lambda: screen.camera_on("outside"))
-        last_activity = time.monotonic()
+        started = last_activity = time.monotonic()
         while time.monotonic() - last_activity < OUTSIDE_IDLE_S:
-            if outside.is_active or visits.face_seen_within(2):
+            if (outside.is_active or visits.face_seen_within(2)
+                    or visits.present_within(2)):
                 last_activity = time.monotonic()
+            if time.monotonic() - started > MAX_VISIT_S:
+                log.info("visit reached %d min: stopping (safety limit)", MAX_VISIT_S // 60)
+                break
             time.sleep(0.5)
         main_thread.call(lambda: screen.camera_off("outside"))
         visits.end()
@@ -685,10 +832,30 @@ def main() -> None:
 
     workers = [start_worker("door", door_loop, screen, main_thread)]
 
+    # Telegram alerts (needs TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in secrets.env)
+    telegram = Telegram()
+    if telegram.enabled:
+        log.info("Telegram alerts on (unfamiliar for %d s -> alert)", alerts.ALERT_AFTER_S)
+    else:
+        log.warning("Telegram alerts off: token or chat ID missing in secrets.env")
+    presence_meter = presence.PresenceMeter()
+    log.info("presence check %s", "on" if presence_meter.ready else
+             "waiting for its first empty-hallway picture (end of the next visit)")
+
+    # Learning who gets let in (closet view + face + speech)
+    closet = letin.ClosetDetector()
+    pending = letin.PendingVisitors()
+    if not closet.ready:
+        log.warning("let-in learning off: no closet picture yet (run tools/set_closet.py)")
+    mic = letin.find_mic()
+    log.info("let-in learning %s; microphone %s", "on" if closet.ready else "off",
+             mic or "NOT FOUND (speech can't be checked)")
+
     # Face recognition + Rule 1 (needs the models and the gallery).
-    visits = Visits(screen, main_thread)
+    visits = Visits(screen, main_thread, telegram, presence_meter, pending=pending)
     try:
-        watcher = faces.FaceWatcher(on_result=visits.add)
+        watcher = faces.FaceWatcher(on_result=visits.add, presence=presence_meter,
+                                    closet=closet)
     except Exception as e:
         log.warning("face recognition off (%s): run tools/enroll.py first", e)
     else:
@@ -696,6 +863,12 @@ def main() -> None:
             f"{n}: {len(v)} photos" for n, v in watcher.gallery.people.items()) or "gallery empty")
         screen.frame_sink = watcher.submit
         workers.append(start_worker("faces", watcher.run_forever))
+        # Telegram questions ("Is this X?", "make familiar?") and your answers.
+        # Uses the face worker's gallery, so what you teach applies at once.
+        if telegram.enabled:
+            visits.desk = Desk(telegram, watcher.gallery, pending)
+            workers.append(start_worker("telegram", visits.desk.run_forever))
+            log.info("Telegram questions on")
     workers.append(start_worker("outside", outside_loop, screen, main_thread, visits))
 
     heartbeat = Heartbeat(workers)
