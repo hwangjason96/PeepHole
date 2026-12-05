@@ -47,7 +47,6 @@ DISPLAY_OUTPUT = "DSI-2"   # the Touch Display 2, as the Pi names it
 # The camera is mounted sideways, so we rotate the whole screen while the
 # camera is showing. If the picture is upside down, use "normal" instead.
 CAMERA_ROTATION = "180"    # wlr-randr transform: normal, 90, 180, 270
-DESKTOP_ROTATION = "270"   # the screen's usual landscape rotation
 
 NEAR_CM = 100              # "someone is at the door" if closer than this
 NEAR_CONFIRM_S = 0         # must stay near this long before the screen turns on
@@ -57,6 +56,8 @@ PIR_WARMUP_S = 60          # motion sensors give false alarms right after power-
 CAMERA_SIZE = (1296, 972)  # preview resolution (a native mode of the OV5647)
 FACE_EVERY_S = 0.33        # send ~3 frames a second to face recognition
 OUTSIDE_IDLE_S = 15        # Rule 1: camera stops this long after motion/faces end
+DISPLAY_GUARD_S = 30       # every 30 s: display awake but shouldn't be? sleep it
+                           # (0 = guard off, e.g. to use the desktop on the Pi)
 HEARTBEAT_EVERY_S = 300    # "I'm alive" ping to Healthchecks.io every 5 minutes
 HEARTBEAT_RETRY_S = 30     # after a failed ping, try again this soon
 # Secrets (like HEALTHCHECK_URL) are NOT in this file. They live in
@@ -164,6 +165,13 @@ class CameraWindow(QWidget):
         layout.addWidget(view)                 # space the camera doesn't use
         layout.addWidget(self.bottom_panel, 1)
 
+    def set_dark(self) -> None:
+        """All black: camera picture hidden, text cleared. The window itself
+        stays up, covering the desktop, so waking the screen never shows it."""
+        self.view.hide()
+        self.top_panel.set_lines([])
+        self.bottom_panel.set_lines([])
+
     def resizeEvent(self, event) -> None:
         # Camera height = width * 3/4, so the picture fills its area exactly.
         self.view.setFixedHeight(self.width() * CAMERA_SIZE[1] // CAMERA_SIZE[0])
@@ -183,7 +191,7 @@ class Screen:
         # Who needs the camera right now: "screen" (Rule 2) and/or "outside"
         # (Rule 1). It streams while this set is not empty.
         self.camera_users = set()
-        self._timing = None
+        self._wake_at = None                 # set while waiting to light the panel
         self.crime_watch = None              # set by main() if home is configured
         self.frame_sink = None               # set by main(): gets frames for faces
         self._last_sent = 0.0
@@ -221,18 +229,76 @@ class Screen:
         out = subprocess.run(["wlopm"], capture_output=True, text=True).stdout
         return f"{DISPLAY_OUTPUT} on" in out
 
-    def _display(self, on: bool) -> None:
+    # Avoiding the desktop flash (each rule below was found by testing):
+    #   1. ANY wlr-randr change (even the same rotation) WAKES a sleeping
+    #      display. So the screen stays in CAMERA_ROTATION all the time.
+    #   2. While the display sleeps, the desktop doesn't place or draw windows,
+    #      so a window shown during sleep only appears AFTER waking (desktop
+    #      visible in between). So our window stays up full-screen ALL the time,
+    #      covering the desktop, and is turned black instead of hidden.
+    #   off: black window -> let the desktop draw it -> SLEEP
+    #   on:  WAKE (shows the black window) -> camera picture appears
+    def _transform(self):
+        out = subprocess.run(["wlr-randr", "--json"], capture_output=True,
+                             text=True, check=True).stdout   # reading doesn't wake it
+        return next((o.get("transform") for o in json.loads(out)
+                     if o["name"] == DISPLAY_OUTPUT), None)
+
+    def ensure_ready(self) -> None:
+        """Enabled + rotated for the camera. Only changes anything after boot
+        (or if something else changed it), and then wakes the display, so
+        callers put it back to sleep right after."""
         if not self._is_enabled():
             log.warning("display was disabled, enabling it")
             self._wlr("--on")
-        if on:
-            subprocess.run(["wlopm", "--on", DISPLAY_OUTPUT], check=True)
-            self._wlr("--transform", CAMERA_ROTATION)   # turn the picture upright
-        else:
-            self._wlr("--transform", DESKTOP_ROTATION)  # leave the desktop normal
-            subprocess.run(["wlopm", "--off", DISPLAY_OUTPUT], check=True)
-        if self._is_awake() != on:
-            raise RuntimeError(f"display did not turn {'on' if on else 'off'}")
+        if self._transform() != CAMERA_ROTATION:
+            log.info("rotating the screen for the camera (%s -> %s)",
+                     self._transform(), CAMERA_ROTATION)
+            self._wlr("--transform", CAMERA_ROTATION)
+
+    def _wake(self) -> None:
+        subprocess.run(["wlopm", "--on", DISPLAY_OUTPUT], check=True)
+        if not self._is_awake():
+            raise RuntimeError("display did not wake up")
+
+    def _sleep(self) -> None:
+        subprocess.run(["wlopm", "--off", DISPLAY_OUTPUT], check=True)
+        if self._is_awake():
+            raise RuntimeError("display did not go to sleep")
+
+    @staticmethod
+    def _let_desktop_draw(seconds: float) -> None:
+        """Give Qt and the desktop time to put our latest picture on screen."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.03)
+
+    def start(self) -> None:
+        """At startup: rotate, then put up our black window WHILE AWAKE (the
+        desktop ignores full-screen requests from windows created while the
+        display sleeps: they stay tiny), let it be drawn, then sleep.
+        Afterwards the window is always what's on screen."""
+        self.ensure_ready()
+        self.window.set_dark()
+        self._wake()                         # a short blink at startup only
+        self.window.showFullScreen()
+        self._let_desktop_draw(1.0)
+        size = (self.window.width(), self.window.height())
+        if size[0] < 300 or size[1] < 300:
+            log.warning("camera window is only %dx%d (not full-screen)", *size)
+        self._sleep()
+        log.info("screen ready: black %dx%d window up, display asleep", *size)
+
+    def guard(self) -> None:
+        """Screen guard (every DISPLAY_GUARD_S, main thread): the display must
+        only be awake when Peephole shows the camera. Anything else that wakes
+        it (e.g. a touch on the touchscreen) gets undone, and logged."""
+        if not self.showing() and self._is_awake():
+            log.warning("display was awake without Peephole (a touch?): "
+                        "putting it back to sleep")
+            self.window.showFullScreen()     # in case something closed/moved it
+            self._sleep()
 
     # ---- camera sharing (call these on the main thread) ----
     def camera_on(self, user: str) -> bool:
@@ -254,17 +320,16 @@ class Screen:
     # ---- Rule 2: screen + camera ----
     def on(self) -> None:
         start = time.monotonic()
-        self._display(True)
-        awake = time.monotonic()
+        self.ensure_ready()                  # normally does nothing (see above)
         # Crime info: read from the cache, so this is instant (no internet).
         self.window.top_panel.set_lines(self.crime_watch.lines() if self.crime_watch else [])
         self.window.bottom_panel.set_lines([])
-        self.window.showFullScreen()
-        self._timing = (start, awake)        # _on_frame logs the first frame
+        self.window.view.show()
         if not self.camera_on("screen"):
-            self._timing = None              # camera was already running (Rule 1)
             log.info("camera already running (outside motion)")
-        log.info("SCREEN ON  (display + camera)")
+        self._wake()                         # shows our window: black, then camera
+        self._wake_at = start                # _on_frame logs when the picture comes
+        log.info("SCREEN ON  (lit after %.2f s)", time.monotonic() - start)
 
     def showing(self) -> bool:
         return "screen" in self.camera_users
@@ -272,12 +337,9 @@ class Screen:
     def _on_frame(self, request) -> None:
         """Picamera2 calls this for every frame. With a Qt preview, that happens
         on the MAIN thread, so keep it quick: no face work here."""
-        if self._timing is not None:
-            start, awake = self._timing
-            self._timing = None
-            now = time.monotonic()
-            log.info("camera showing after %.2f s (screen wake %.2f s, camera %.2f s)",
-                     now - start, awake - start, now - awake)
+        if self._wake_at is not None:
+            log.info("camera picture after %.2f s", time.monotonic() - self._wake_at)
+            self._wake_at = None
         # A few frames a second go to face recognition (it can't use all 28).
         now = time.monotonic()
         if self.frame_sink is not None and now - self._last_sent >= FACE_EVERY_S:
@@ -286,10 +348,12 @@ class Screen:
             self.frame_sink(request.make_array("main").copy())
 
     def off(self) -> None:
-        if self.showing():
-            self.window.hide()
-            self.camera_off("screen")        # keeps streaming if Rule 1 needs it
-        self._display(False)
+        self._wake_at = None
+        self.window.set_dark()               # black window (never hidden)...
+        if self._is_awake():
+            self._let_desktop_draw(0.15)     # ...actually on screen...
+        self._sleep()                        # ...before the panel goes dark
+        self.camera_off("screen")            # keeps streaming if Rule 1 needs it
         log.info("SCREEN OFF (display%s)",
                  "; camera still on for outside motion" if self.camera_users else " + camera")
 
@@ -573,7 +637,8 @@ def main() -> None:
     app = QApplication(sys.argv)
     main_thread = MainThread()
     screen = Screen()
-    screen.off()  # Spec: display and camera are NEVER on by default.
+    screen.start()  # Spec: display and camera are NEVER on by default (one
+                    # short black blink while our window is put up)
 
     # Crime near home: needs HOME_LAT / HOME_LON in secrets.env (never logged).
     try:
@@ -596,6 +661,13 @@ def main() -> None:
     tick = QTimer()
     tick.timeout.connect(lambda: None)
     tick.start(200)
+
+    # Screen guard: the display is never on unless Peephole shows the camera.
+    if DISPLAY_GUARD_S:
+        guard_timer = QTimer()
+        guard_timer.timeout.connect(screen.guard)
+        guard_timer.start(DISPLAY_GUARD_S * 1000)
+        log.info("screen guard on (checks every %d s)", DISPLAY_GUARD_S)
 
     def start_worker(name: str, fn, *args) -> threading.Thread:
         """Run fn on a background thread. If it crashes, quit with an error
