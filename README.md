@@ -18,7 +18,8 @@ While the camera is on for Rule 1:
 
 - **Familiar face**: nothing happens.
 - **Unfamiliar person at the door for 2 minutes** (measured by how much of
-  the picture they cover): a Telegram photo alert.
+  the picture differs from the empty hallway; no face needed): a Telegram
+  photo alert.
 - **"Almost" a match**: Telegram asks *"Is this X?"* with Yes/No buttons.
   Yes adds that photo to X's faces.
 - **Let in**: the door opens (the camera sees the brown closet), a face is
@@ -99,6 +100,32 @@ using the inside motion sensor and the sonar. But the door swings inward
 toward them, so they fire on every opening, including someone coming in from
 outside (live test: 0 of 2 right).
 
+### Empty hallway: dark and bright, and light changes
+
+"Someone in view" means 10%+ of the picture differs from the **empty
+hallway**. Light changes that too: on Dec 6 sunrise made the empty hallway
+39% "different" from the night picture. That sent a false 2-minute alert
+and kept the camera and face AI running for 15 minutes (Pi at 65 °C instead
+of 50 °C). Two fixes:
+
+- **Two empty-hallway pictures, dark and bright.** The difference is measured
+  against the closer one. A new empty picture replaces the one it looks most
+  like, so the morning doesn't overwrite the night picture.
+- **Light creeps in; people walk in.** Frame to frame, a person standing
+  still looks exactly like a light change (live test, face turned away: most
+  frames changed 0.000, and a "still for 30 s" rule re-learned the person
+  after 37 s). The difference is how it arrived: walking in changed 20% of
+  the picture in one frame; light never jumps like that. So, while the
+  picture differs from the hallway with no face and almost nothing changes
+  frame to frame (under 0.5%):
+
+  | Since the view was last clear | Re-learn the hallway after |
+  |---|---|
+  | nothing moved in (5%+ in one frame) | **30 s**: a light change, so no false alert |
+  | something moved in | **5 min** perfectly still (the 2-minute alert has gone out by then; this only turns the camera off sooner than the 15-min limit) |
+
+  The log says `light change, re-learned the bright hallway picture`.
+
 ### Camera covered or blacked out
 
 Always alerts (familiar or not). Covered = **sharpness under 8** or
@@ -149,10 +176,12 @@ src/
   peephole.py      main program: sensors, Rule 1 / Rule 2, screen, camera, visits
   faces.py         face detection (YuNet) + recognition (SFace), the gallery
   presence.py      "how much of the picture is covered" vs the empty hallway
+                   (dark + bright pictures)
   alerts.py        the 2-minute unfamiliar timer, abnormal-activity check,
-                   door-opened log, door swing, covered camera
+                   door-opened log, door swing, covered camera, light change
   sound.py         the shared microphone (loudness + speech numbers)
-  motion.py        camera measurements: door slide, sharpness, brightness
+  motion.py        camera measurements: door slide, sharpness, brightness,
+                   change since the last frame
   letin.py         let-in signals: closet, pending visitors
   desk.py          Telegram questions and your answers
   telegram_bot.py  small Telegram Bot API client
@@ -170,7 +199,7 @@ tools/             checks, tests and setup (below)
 | `~/.local/share/peephole/models/` | face models (YuNet, SFace) |
 | `~/.local/share/peephole/faces/<Name>/` | photos of familiar people |
 | `~/.local/share/peephole/gallery.npz` | face "fingerprints" built from those photos |
-| `~/.local/share/peephole/background.png` | the empty hallway |
+| `~/.local/share/peephole/background_dark.png`, `background_bright.png` | the empty hallway, at night and in daylight (`background.png`: the old single one, read once) |
 | `~/.local/share/peephole/closet_hist.npy` | the closet's colors (= door open) |
 | `~/.local/share/peephole/pending/` | unfamiliar visitors who were let in, with a count |
 
@@ -194,7 +223,7 @@ python3 tools/sensor_check.py [seconds]      # PIRs + distance, live
 python3 tools/camera_check.py [out.jpg]      # take one picture
 python3 tools/mic_check.py [seconds]         # talk, clap or knock: shows dBFS + "VERY LOUD"
 DISPLAY=:0 QT_QPA_PLATFORM=xcb python3 tools/screen_check.py [cycles]
-python3 tools/motion_watch.py [seconds]      # slide, sharpness, brightness per frame
+python3 tools/motion_watch.py [seconds]      # slide, sharpness, brightness, change per frame
 python3 tools/closet_watch.py [seconds]      # closet score per frame
 ```
 
@@ -203,7 +232,7 @@ python3 tools/closet_watch.py [seconds]      # closet score per frame
 ```bash
 python3 tools/enroll.py                      # rebuild the gallery from faces/
 python3 tools/enroll_camera.py <Name> 30 8   # add door-camera photos of someone
-python3 tools/set_background.py              # nobody in front of the door
+python3 tools/set_background.py              # nobody in front of the door (once by day, once at night)
 python3 tools/set_closet.py                  # door closed, open it on the countdown
 python3 tools/telegram_setup.py              # find your chat ID, send a test
 python3 tools/crime_check.py [--example]     # see the crime data now
@@ -214,7 +243,8 @@ python3 tools/crime_check.py [--example]     # see the crime data now
 ```bash
 python3 tools/test_logic.py      # Rule 2 timing
 python3 tools/test_alerts.py     # 2-minute timer, abnormal activity, door opened,
-                                 # door swing, covered camera
+                                 # door swing, covered camera, light change,
+                                 # dark/bright hallway pictures
 python3 tools/test_letin.py      # speech, closet, let-in counting
 python3 tools/test_crime.py      # crime parsing and distances
 ```

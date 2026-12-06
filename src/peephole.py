@@ -535,6 +535,7 @@ class Visits:
         self._last_answer = None
         self.tracker = alerts.LingerTracker()
         self.crisis = alerts.CrisisDetector()
+        self.still = alerts.StillScene()     # "different" but frozen = light change
         self.motion_at = None            # last outside PIR motion (outside_loop sets it)
         self.snapshot = None             # photo for the alert: biggest face, or latest
         self.last_image = None
@@ -611,6 +612,9 @@ class Visits:
                 now, present, s is not None and s.zone == "familiar")
             loud_at, loudest = (self.mic.last_loud(alerts.LOUD_DB)
                                 if self.mic is not None else (None, None))
+            relearn = (self.active and self.presence is not None and m is not None
+                       and not door and not covered
+                       and self.still.update(now, present, s is not None, m.change))
             crisis = self.active and self.crisis.update(
                 now, self.motion_at, loud_at, coverage, self.door_seen_at,
                 s.zone if s is not None else None)
@@ -629,6 +633,11 @@ class Visits:
         if presence_changed:
             log.info("%s", "someone in view" + (f" (coverage {coverage:.0%})"
                      if coverage is not None else "") if present else "view clear")
+        if relearn:
+            slot = self.presence.set_background(image)
+            log.info("view still with no face (%.0f%% different from the empty "
+                     "hallway): light change, re-learned the %s hallway picture",
+                     (coverage or 0) * 100, slot)
         if alert:
             self._send_alert()
         if crisis:
@@ -743,8 +752,8 @@ class Visits:
                           or self.last_coverage < presence.PRESENT_COVERAGE
                           or seconds >= MAX_VISIT_S))
             if empty and self.presence is not None:
-                self.presence.set_background(self.last_image)
-                log.info("empty-hallway picture updated")
+                slot = self.presence.set_background(self.last_image)
+                log.info("empty-hallway picture updated (%s)", slot)
             # What the let-in / question checks need (they run after the lock)
             door_open_at, closet_face = self.door_open_at, self.closet_face
             ask_face = self.ask_face
@@ -960,8 +969,12 @@ def main() -> None:
     else:
         log.warning("Telegram alerts off: token or chat ID missing in secrets.env")
     presence_meter = presence.PresenceMeter()
-    log.info("presence check %s", "on" if presence_meter.ready else
+    log.info("presence check %s", ("on (empty-hallway pictures: %s)"
+             % ", ".join(sorted(presence_meter.backgrounds))) if presence_meter.ready else
              "waiting for its first empty-hallway picture (end of the next visit)")
+    log.info("light-change check on (picture still < %.1f%% per frame, no face -> "
+             "re-learn the hallway after %d s, or %d s if something moved in)",
+             alerts.STILL_CHANGE * 100, alerts.STILL_S, alerts.STILL_AFTER_MOVE_S)
 
     # Learning who gets let in (closet view + face + speech)
     closet = letin.ClosetDetector()

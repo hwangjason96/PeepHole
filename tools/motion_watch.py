@@ -5,7 +5,8 @@ Run on the Pi:  python3 tools/motion_watch.py [seconds] [output.txt]
 Do the things you want measured while it runs (walk past, open the door,
 cover the lens). Frames are taken ~3 per second, like Peephole does.
 Columns: time, dx (sideways slide), response (how sure), brightness,
-detail, sharpness, coverage (difference from the empty hallway), closet score.
+detail, sharpness, coverage (difference from the empty hallway), closet score,
+change (share of the picture changed since the previous frame).
 Pauses the Peephole service (it holds the camera) and restarts it.
 """
 
@@ -34,7 +35,7 @@ try:
     picam2.start()
     time.sleep(1.0)
     print(f"recording for {seconds:.0f} s", flush=True)
-    print("   time     dx     dy  resp  bright detail  sharp  cover closet", flush=True)
+    print("   time     dx     dy  resp  bright detail  sharp  cover closet change", flush=True)
     begin = time.monotonic()
     previous = None
     while time.monotonic() - begin < seconds:
@@ -44,7 +45,8 @@ try:
         score = closet.score(image) if closet.ready else float("nan")
         cover = meter.coverage(image) if meter.ready else float("nan")
         print(f"{started - begin:7.2f} {m.dx:6.1f} {m.dy:6.1f} {m.response:5.2f} "
-              f"{m.brightness:7.1f} {m.detail:6.1f} {m.sharpness:6.1f} {cover:6.2f} {score:6.2f}",
+              f"{m.brightness:7.1f} {m.detail:6.1f} {m.sharpness:6.1f} {cover:6.2f} {score:6.2f} "
+              f"{m.change if m.change is not None else float('nan'):6.3f}",
               flush=True)
         time.sleep(max(0.0, 0.33 - (time.monotonic() - started)))
     picam2.stop()

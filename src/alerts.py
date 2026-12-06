@@ -254,3 +254,59 @@ class CoverWatcher:
             if self.alerted and now - self.clear_since >= self.clear_s:
                 self.alerted = False       # clear for a while: re-arm
         return False
+
+
+# ---- The view changed but nothing moves: it's the light, not a person ---------
+# Sunrise or a lamp changes how the hallway looks, so the picture differs from
+# the saved empty hallway ("someone in view") with nobody there. Then the 2-min
+# alert fired and the camera ran for 15 minutes.
+# Frame to frame, a person standing still looks just like a light change
+# (live test: 0.000 change on most frames). What differs is how it ARRIVED:
+# a person walks in (live test: 20% of the picture changed in one frame),
+# light creeps in. So, with the picture "different", no face, and almost no
+# change from frame to frame:
+#   nothing moved in since the view was last clear -> light: re-learn after STILL_S
+#   something moved in                             -> likely a person: only after
+#                                                     STILL_AFTER_MOVE_S (the
+#                                                     2-min alert has gone by then)
+STILL_CHANGE = 0.005       # under 0.5% of the picture changed since the last frame
+MOVE_CHANGE = 0.05         # 5%+ changed in one frame = something moved in
+STILL_S = 30
+STILL_AFTER_MOVE_S = 300
+STILL_MAX_GAP_S = 2        # frames further apart than this break the streak
+
+
+class StillScene:
+    def __init__(self, still_s: float = STILL_S,
+                 still_after_move_s: float = STILL_AFTER_MOVE_S):
+        self.still_s = still_s
+        self.still_after_move_s = still_after_move_s
+        self.since = None          # start of the current still streak
+        self.last = None
+        self.moved_in = False      # something moved while the view was "different"
+
+    def needed_s(self) -> float:
+        return self.still_after_move_s if self.moved_in else self.still_s
+
+    def update(self, now: float, present: bool, face: bool, change) -> bool:
+        """present: picture differs from the empty hallway; face: a face in this
+        frame; change: motion.Motion.change (None = no previous frame).
+        Returns True once when the empty hallway should be re-learned."""
+        broken = self.last is not None and now - self.last > STILL_MAX_GAP_S
+        self.last = now
+        if not present:
+            self.moved_in = False            # view clear: start over
+        elif change is not None and change >= MOVE_CHANGE:
+            self.moved_in = True
+        quiet = (present and not face and change is not None
+                 and change < STILL_CHANGE)
+        if not quiet:
+            self.since = None
+            return False
+        if self.since is None or broken:
+            self.since = now                 # a new still streak starts
+        if now - self.since >= self.needed_s():
+            self.since = None
+            self.moved_in = False
+            return True
+        return False

@@ -11,6 +11,9 @@ And for each frame on its own:
 
   brightness   average brightness (0-255): a dead or taped-over camera is dark,
   detail       how much the picture varies (std dev),
+  change       share of the picture (0..1) that differs from the previous
+               frame. A light change (sunrise) creeps slowly: ~0 per frame.
+               A person, even standing still, sways a little.
   sharpness    how much fine detail (edges) there is. A hand ON the lens is
                far out of focus: almost no sharp edges, even when light leaks
                around it and the camera brightens its exposure (we measured:
@@ -29,6 +32,7 @@ import numpy as np
 
 SMALL = (96, 128)          # width x height (upright), same as presence.py
 SHARP_SIZE = (288, 384)    # sharpness needs a bit more resolution
+CHANGE_LEVEL = 25          # brightness difference (0-255) that counts as "changed"
 
 
 @dataclass
@@ -40,6 +44,7 @@ class Motion:
     detail: float          # std dev of brightness
     sharpness: float       # fine edges (variance of the Laplacian)
     gap: float = 0.0       # seconds since the frame it was compared with (0 = none)
+    change: float | None = None   # share changed since that frame (None = no frame)
 
 
 def small_gray(image_bgr):
@@ -75,4 +80,6 @@ def measure(image_bgr, previous=None):
     if _WINDOW is None:
         _WINDOW = cv2.createHanningWindow((SMALL[0], SMALL[1]), cv2.CV_32F)
     (dx, dy), response = cv2.phaseCorrelate(a, b, _WINDOW)
-    return Motion(float(dx), float(dy), float(response), brightness, detail, sharp), gray
+    change = float((np.abs(a - b) > CHANGE_LEVEL).mean())
+    return Motion(float(dx), float(dy), float(response), brightness, detail, sharp,
+                  change=change), gray

@@ -200,5 +200,65 @@ check("covered, uncovered 2 s, covered again -> still ONE alert",
 check("covered, clear 15 s, covered again -> a second alert",
       len(covers(hand + [M()] * 45 + hand)), 2)
 
+# --- still scene: the light changed, nobody moves -> re-learn the hallway
+def still(frames, step=0.33):
+    """frames: (present, face, change). Returns times it says "re-learn"."""
+    s, out = alerts.StillScene(), []
+    for i, (p, f, c) in enumerate(frames):
+        if out:
+            p = False                      # re-learned: the view now looks empty
+        if s.update(i * step, p, f, c):
+            out.append(round(i * step))
+    return out
+
+light = [(True, False, 0.0)] * 200           # sunrise: "different", but frozen
+check("light change, nothing moves -> re-learn once at 30 s", still(light), [30])
+sway = [(True, False, 0.0 if i % 9 else 0.02) for i in range(200)]
+check("a person standing still but swaying -> never", still(sway), [])
+# Live test (Dec 6): walked in (20% change in a frame), then stood still,
+# face away, ~70 s at 0.000-0.006 change. The first rule re-learned at 46 s.
+walk_in = [(True, False, c) for c in (0.023, 0.209, 0.203, 0.156, 0.028, 0.071)]
+stand = [(True, False, 0.0)] * 220                       # ~73 s
+check("you: walked in, stood still 73 s (live test) -> NOT re-learned",
+      still(walk_in + stand), [])
+check("walked in, perfectly still for 5+ min -> re-learned only then",
+      still(walk_in + [(True, False, 0.0)] * 950), [302])
+check("walked in, left (view clear), then the light changed -> 30 s again",
+      still(walk_in + [(False, False, 0.0)] * 5 + [(True, False, 0.0)] * 200), [34])
+check("still, but a face in view -> never",
+      still([(True, True, 0.0)] * 200), [])
+check("view clear -> never", still([(False, False, 0.0)] * 200), [])
+check("a face at 20 s restarts the count -> re-learn at 50 s",
+      still([(True, False, 0.0)] * 60 + [(True, True, 0.0)] + [(True, False, 0.0)] * 140), [50])
+check("first frame (no previous) doesn't count, rest still -> 30 s",
+      still([(True, False, None)] + [(True, False, 0.0)] * 100), [30])
+
+# --- two empty-hallway pictures: dark and bright
+import tempfile  # noqa: E402
+
+def scene(level, block=None):
+    """A fake hallway: a gradient at some light level, maybe with a shadow block."""
+    img = np.tile(np.linspace(40, 200, 96, dtype=np.float32), (128, 1)) * level
+    if block is not None:
+        img[20:80, block:block + 30] *= 0.3
+    gray = np.clip(img, 0, 255).astype(np.uint8)
+    import cv2
+    return cv2.cvtColor(cv2.resize(gray, (480, 640)), cv2.COLOR_GRAY2BGR)
+
+with tempfile.TemporaryDirectory() as d:
+    files = {"dark": os.path.join(d, "dark.png"), "bright": os.path.join(d, "bright.png")}
+    meter = presence.PresenceMeter(files, old_file=None)
+    night, day = scene(0.5, block=10), scene(1.0, block=60)   # shadows in different places
+    check("no pictures yet -> coverage None", meter.coverage(day), None)
+    meter.set_background(night)
+    check("only the night picture: the day view looks 'different'", meter.coverage(day) > 0.1, True)
+    check("second picture (day) is stored as the bright one", meter.set_background(day), "bright")
+    check("then the day view is empty", meter.coverage(day) < 0.02, True)
+    check("and the night view is still empty too", meter.coverage(night) < 0.02, True)
+    check("a new night picture replaces the DARK one", meter.set_background(scene(0.5, block=12)), "dark")
+    check("the day picture survived", meter.coverage(day) < 0.02, True)
+    again = presence.PresenceMeter(files, old_file=None)
+    check("both pictures load again after a restart", sorted(again.backgrounds), ["bright", "dark"])
+
 print(f"\n{'all passed' if not failed else f'{failed} FAILED'}")
 sys.exit(1 if failed else 0)
